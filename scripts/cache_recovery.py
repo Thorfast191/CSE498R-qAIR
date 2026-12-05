@@ -5,31 +5,54 @@ E15 -- recovering and backing up the canonical Tier 0 cache.
         [--canonical-dir C] --out compare.json
     python scripts/cache_recovery.py restore --rebuild-dir R --cache-dir C --compare compare.json
     python scripts/cache_recovery.py backup --cache-dir C --dest D [--manifest M] --out record.json
+    python scripts/cache_recovery.py locks --cache-dir C [--move-aside] [--out record.json]
 
 `compare` checks a rebuilt split against the canonical cache-build manifest
-(commit 44fc12a, session 20261028_135552_44fc12a) at three levels:
+(commit 44fc12a, session 20261028_135552_44fc12a):
 
-  EXACT      file sha256 equals the manifest's: the cache is restored exactly;
-  SAME_TEXT  the file differs but hypotheses_sha256 (every question, option
-             list and hypothesis text, in order) equals the manifest's;
-  DIFFERENT  the text differs too.
+  EXACT               file sha256 equals the manifest's: restored exactly;
+  CONTENT_EQUIVALENT  the canonical file of the split exists and, item by
+                      item, (1) every question, option list and hypothesis
+                      text is identical, as are hyp_option, polarity,
+                      is_fallback and y; (2) the max abs difference of every
+                      tensor (H, O, Q, llm_logprob) is <= 1e-5; (3) the
+                      support - attack margin statistic (evaluation/
+                      baselines.evidence_vote) is correct on exactly the same
+                      items (option (c), 2026-12-05);
+  SAME_TEXT           hypotheses_sha256 (every question, option list and
+                      hypothesis text, in order) equals the manifest's, and
+                      the content could not be shown equivalent;
+  DIFFERENT           the text differs.
 
 The file stores the build's provenance, including each segment's torch
 version, device name and start index (training/dataset.py
 _start_provenance), so a build under another torch, or interrupted at other
-points, cannot be EXACT even when its text and tensors agree. When the
-canonical file of the split still exists (validation), the tensors are
-compared item by item as well. Exit status is 0 only if every split is
-EXACT.
+points, cannot be EXACT even when its text and tensors agree; the decision
+is then made on content. Content can be compared only while the canonical
+file of the split exists (validation; E15). Exit status is 0 only if every
+split is EXACT.
 
 `restore` copies rebuilt .pt files into the canonical directory only when
-the compare record says EXACT for each of them, and never over an
-existing file.
+the compare record says EXACT for each of them (or, with
+--allow-content-equivalent and --new-manifest, CONTENT_EQUIVALENT: the
+canonical manifest stays the reference and a new manifest with the rebuilt
+files' hashes is written alongside it), and never over an existing file.
 
 `backup` copies every cache file (`*.pt`, `*.pt.header.json`) to a second
 location, checks the sha256 of every copy against its source, and writes a
 record with the hashes (and the manifest's, when given). It never
 overwrites a different file.
+
+`locks` lists the build lock files (`*.pt.lock`) in a cache directory. A
+lock whose heartbeat is older than QAIRDataset.LOCK_STALE_SECONDS (15 min)
+has no live build behind it (a running build rewrites it at every
+autosave). With --move-aside, stale locks are moved, never deleted, to
+`<cache-dir>/_stale_locks/`; a live lock stops the command (exit 1) and
+nothing is moved. Readers of a complete cache never look at locks
+(training/dataset.py checks them only before building), so a stale lock
+cannot block or alter an evaluation; it is moved aside so that a later build
+or restore in that folder starts from a clean state and the incident stays
+on record.
 """
 
 import argparse
@@ -38,16 +61,24 @@ import json
 import os
 import shutil
 import sys
+import time
+
+import torch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
 from config import cache_filename  # noqa: E402
-from training.dataset import safe_load_cache  # noqa: E402
+from evaluation.baselines import evidence_vote  # noqa: E402
+from training.dataset import QAIRDataset, safe_load_cache  # noqa: E402
 from training.manifest import file_sha256  # noqa: E402
 
 ARC_CONFIG = "ARC-Easy"
 TENSOR_FIELDS = ("H", "O", "Q", "llm_logprob")
+TEXT_FIELDS = ("question", "options", "hypotheses")
+STRUCTURE_FIELDS = ("hyp_option", "polarity", "is_fallback", "y")
+CONTENT_TOLERANCE = 1e-5          # option (c), 2026-12-05
+STALE_LOCK_DIR = "_stale_locks"
 
 
 class RecoveryError(RuntimeError):
@@ -59,22 +90,58 @@ def load_manifest(path):
         return json.load(f)
 
 
+def same_value(a, b):
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        return (torch.is_tensor(a) and torch.is_tensor(b) and a.shape == b.shape
+                and bool(torch.equal(a, b)))
+    return a == b
+
+
+def margin_correct(sample):
+    """Whether the support - attack margin statistic picks the right option."""
+    return int(evidence_vote(sample).argmax().item()) == int(sample["y"])
+
+
 def compare_tensors(rebuilt, canonical):
-    """Item-level differences of two caches of the same split."""
+    """Item-level content comparison of two caches of the same split."""
 
     a, b = rebuilt["samples"], canonical["samples"]
-    if len(a) != len(b):
-        return {"n_rebuilt": len(a), "n_canonical": len(b), "comparable": False}
+    n = len(a)
+    if n != len(b):
+        return {"n_rebuilt": n, "n_canonical": len(b), "comparable": False}
 
-    texts = sum(x["hypotheses"] != y["hypotheses"] for x, y in zip(a, b))
-    max_abs = {}
+    text_same = sum(all(x.get(f) == y.get(f) for f in TEXT_FIELDS) for x, y in zip(a, b))
+    structure_same = sum(all(same_value(x.get(f), y.get(f)) for f in STRUCTURE_FIELDS)
+                         for x, y in zip(a, b))
+
+    max_abs, shape_mismatch = {}, {}
     for field in TENSOR_FIELDS:
-        diffs = [float((x[field].float() - y[field].float()).abs().max())
-                 for x, y in zip(a, b)
-                 if field in x and field in y and x[field].shape == y[field].shape]
+        pairs = [(x[field], y[field]) for x, y in zip(a, b) if field in x and field in y]
+        same_shape = [(p, q) for p, q in pairs if p.shape == q.shape]
+        shape_mismatch[field] = n - len(same_shape)
+        diffs = [float((p.float() - q.float()).abs().max()) if p.numel() else 0.0
+                 for p, q in same_shape]
         max_abs[field] = max(diffs) if diffs else None
-    return {"n_rebuilt": len(a), "n_canonical": len(b), "comparable": True,
-            "items_with_different_hypotheses": int(texts), "max_abs_diff": max_abs}
+
+    try:
+        ra = [margin_correct(x) for x in a]
+        rb = [margin_correct(y) for y in b]
+        margin = {"rebuilt_correct": sum(ra), "canonical_correct": sum(rb),
+                  "items_same_correctness": sum(p == q for p, q in zip(ra, rb))}
+    except (KeyError, IndexError, RuntimeError) as err:
+        margin = {"error": f"{type(err).__name__}: {err}"}
+
+    tensors_within = all(max_abs[f] is not None and max_abs[f] <= CONTENT_TOLERANCE
+                         and shape_mismatch[f] == 0 for f in TENSOR_FIELDS)
+    equivalent = (text_same == n and structure_same == n and tensors_within
+                  and margin.get("items_same_correctness") == n)
+    return {"n_rebuilt": n, "n_canonical": len(b), "comparable": True,
+            "items_with_identical_text": int(text_same),
+            "items_with_different_hypotheses": int(n - text_same),
+            "items_with_identical_structure": int(structure_same),
+            "max_abs_diff": max_abs, "items_with_shape_mismatch": shape_mismatch,
+            "tolerance": CONTENT_TOLERANCE, "tensors_within_tolerance": tensors_within,
+            "margin_statistic": margin, "content_equivalent": equivalent}
 
 
 def compare_split(split, rebuild_dir, manifest, canonical_dir=None, arc_config=ARC_CONFIG):
@@ -107,8 +174,38 @@ def compare_split(split, rebuild_dir, manifest, canonical_dir=None, arc_config=A
 
     canonical = os.path.join(canonical_dir, name) if canonical_dir else None
     if canonical and os.path.exists(canonical) and result["verdict"] != "EXACT":
-        result["tensor_comparison"] = compare_tensors(data, safe_load_cache(canonical))
+        content = compare_tensors(data, safe_load_cache(canonical))
+        result["tensor_comparison"] = content
+        if content.get("content_equivalent"):
+            result["verdict"] = "CONTENT_EQUIVALENT"
     return result
+
+
+def format_content(t):
+    if not t.get("comparable"):
+        return [f"    content: not comparable ({t['n_rebuilt']} rebuilt vs "
+                f"{t['n_canonical']} canonical items)"]
+    n = t["n_rebuilt"]
+    m = t["margin_statistic"]
+    lines = [
+        f"    (1) identical question/options/hypotheses: {t['items_with_identical_text']}/{n}"
+        f"   identical hyp_option/polarity/is_fallback/y: "
+        f"{t['items_with_identical_structure']}/{n}",
+        "    (2) max abs difference: " + "  ".join(
+            f"{f} {'-' if v is None else f'{v:.3g}'}"
+            + (f" ({t['items_with_shape_mismatch'][f]} shape mismatches)"
+               if t["items_with_shape_mismatch"][f] else "")
+            for f, v in t["max_abs_diff"].items())
+        + f"   (tolerance {t['tolerance']:g}: "
+        + ("within" if t["tensors_within_tolerance"] else "EXCEEDED") + ")",
+    ]
+    if "error" in m:
+        lines.append(f"    (3) margin statistic: could not be computed ({m['error']})")
+    else:
+        lines.append(f"    (3) margin statistic correct: rebuilt {m['rebuilt_correct']}/{n}, "
+                     f"canonical {m['canonical_correct']}/{n}; same correctness on "
+                     f"{m['items_same_correctness']}/{n} items")
+    return lines
 
 
 def format_compare(results):
@@ -122,40 +219,125 @@ def format_compare(results):
             lines.append(f"    segments rebuilt : {r['rebuilt_segments']}")
             lines.append(f"    segments manifest: {r['manifest_segments']}")
         if "tensor_comparison" in r:
-            lines.append(f"    vs the canonical file: {r['tensor_comparison']}")
-    if all(r["verdict"] == "EXACT" for r in results):
+            lines.extend(format_content(r["tensor_comparison"]))
+        elif r["verdict"] != "EXACT":
+            lines.append("    content: no canonical file of this split to compare with; "
+                         "only the text hash was checked")
+    verdicts = {r["verdict"] for r in results}
+    if verdicts == {"EXACT"}:
         lines.append("ALL EXACT: the cache is restored exactly.")
+    elif verdicts <= {"EXACT", "CONTENT_EQUIVALENT"}:
+        lines.append("CONTENT-EQUIVALENT (option c): texts identical, tensors within "
+                     f"{CONTENT_TOLERANCE:g}, margin statistic identical. Not an exact "
+                     "restore; paste this to Claude Code.")
     else:
-        lines.append("STOP: not an exact restore. Do not copy or use the rebuilt files; "
-                     "paste this to Claude Code (decision: new canonical cache + Tier 0' "
-                     "control, or rebuild in the original environment).")
+        lines.append("STOP: neither exact nor content-equivalent. Do not copy or use the "
+                     "rebuilt files; paste this to Claude Code.")
     return "\n".join(lines)
 
 
-def restore(rebuild_dir, cache_dir, compare_path, arc_config=ARC_CONFIG):
-    """Copies each EXACT rebuilt split into cache_dir; returns the copied paths."""
+def restore(rebuild_dir, cache_dir, compare_path, arc_config=ARC_CONFIG,
+            allow_content_equivalent=False, new_manifest=None, canonical_manifest=None):
+    """
+    Copies each rebuilt split into cache_dir; returns the copied paths.
+    EXACT only, unless allow_content_equivalent (option c): then
+    CONTENT_EQUIVALENT is accepted too, and new_manifest is written with the
+    copied files' hashes, the canonical manifest staying the reference.
+    """
 
     with open(compare_path) as f:
         results = json.load(f)["results"]
 
-    not_exact = [r["split"] for r in results if r["verdict"] != "EXACT"]
-    if not_exact or not results:
-        raise RecoveryError(f"refusing to restore: not EXACT: {not_exact or 'no splits'}")
+    accepted = {"EXACT", "CONTENT_EQUIVALENT"} if allow_content_equivalent else {"EXACT"}
+    refused = [r["split"] for r in results if r["verdict"] not in accepted]
+    if refused or not results:
+        raise RecoveryError(f"refusing to restore: not {' or '.join(sorted(accepted))}: "
+                            f"{refused or 'no splits'}")
+    if allow_content_equivalent and not (new_manifest and canonical_manifest):
+        raise RecoveryError("a content-equivalent restore needs --new-manifest and "
+                            "--canonical-manifest")
+    if new_manifest and os.path.exists(new_manifest):
+        raise RecoveryError(f"{new_manifest} exists; restore never overwrites")
 
-    copied = []
+    for r in results:
+        dst = os.path.join(cache_dir, cache_filename(r["split"], arc_config))
+        if os.path.exists(dst):
+            raise RecoveryError(f"{dst} exists; restore never overwrites")
+
+    copied, entries = [], {}
     for r in results:
         name = cache_filename(r["split"], arc_config)
         src, dst = os.path.join(rebuild_dir, name), os.path.join(cache_dir, name)
-        if os.path.exists(dst):
-            raise RecoveryError(f"{dst} exists; restore never overwrites")
-        if file_sha256(src) != r["manifest_file_sha256"]:
+        if file_sha256(src) != r["file_sha256"]:
             raise RecoveryError(f"{src} changed since the compare")
         shutil.copy2(src, dst)
-        if file_sha256(dst) != r["manifest_file_sha256"]:
+        if file_sha256(dst) != r["file_sha256"]:
             os.remove(dst)
-            raise RecoveryError(f"copy of {src} does not hash to the manifest; removed")
+            raise RecoveryError(f"copy of {src} does not hash to the compare record; removed")
         copied.append(dst)
+        entries[r["split"]] = {"path": dst, "file_sha256": r["file_sha256"],
+                               "hypotheses_sha256": r["hypotheses_sha256"],
+                               "verdict": r["verdict"],
+                               "canonical_file_sha256": r["manifest_file_sha256"],
+                               "generation": {"segments": r["rebuilt_segments"]}}
+
+    if new_manifest:
+        os.makedirs(os.path.dirname(os.path.abspath(new_manifest)), exist_ok=True)
+        with open(new_manifest, "w") as f:
+            json.dump({"kind": "E15 content-equivalent restore (option c)",
+                       "reference_manifest": canonical_manifest,
+                       "reference_manifest_sha256": file_sha256(canonical_manifest),
+                       "compare": compare_path, "rebuild_dir": rebuild_dir,
+                       "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                       "caches": entries}, f, indent=1)
     return copied
+
+
+def find_locks(cache_dir, now=None):
+    """Every build lock in cache_dir with its heartbeat age and status."""
+
+    now = time.time() if now is None else now
+    locks = []
+    for path in sorted(glob.glob(os.path.join(cache_dir, "*.lock"))):
+        entry = {"file": os.path.basename(path),
+                 "mtime_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                            time.gmtime(os.path.getmtime(path)))}
+        try:
+            with open(path) as f:
+                info = json.load(f)
+            heartbeat = float(info["heartbeat"])
+            entry.update(pid=info.get("pid"), raw_index=info.get("raw_index"))
+        except (OSError, ValueError, KeyError, TypeError):
+            heartbeat = os.path.getmtime(path)
+            entry["unreadable"] = True
+        entry["heartbeat_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(heartbeat))
+        entry["age_minutes"] = round((now - heartbeat) / 60, 1)
+        entry["status"] = ("STALE" if now - heartbeat > QAIRDataset.LOCK_STALE_SECONDS
+                           else "LIVE")
+        locks.append(entry)
+    return locks
+
+
+def move_stale_locks(cache_dir, now=None):
+    """Moves every stale lock to cache_dir/_stale_locks; stops on a live one."""
+
+    locks = find_locks(cache_dir, now)
+    live = [e["file"] for e in locks if e["status"] == "LIVE"]
+    if live:
+        raise RecoveryError(f"live build lock(s) in {cache_dir}: {live}; a build may be "
+                            "running there. Nothing was moved.")
+
+    aside = os.path.join(cache_dir, STALE_LOCK_DIR)
+    for e in locks:
+        os.makedirs(aside, exist_ok=True)
+        dst = os.path.join(aside, e["file"])
+        k = 1
+        while os.path.exists(dst):
+            dst = os.path.join(aside, f"{e['file']}.{k}")
+            k += 1
+        shutil.move(os.path.join(cache_dir, e["file"]), dst)
+        e["moved_to"] = dst
+    return locks
 
 
 def backup(cache_dir, dest, manifest_path=None):
@@ -213,12 +395,20 @@ def main(argv=None):
     r.add_argument("--rebuild-dir", required=True)
     r.add_argument("--cache-dir", required=True)
     r.add_argument("--compare", required=True)
+    r.add_argument("--allow-content-equivalent", action="store_true")
+    r.add_argument("--new-manifest", default=None)
+    r.add_argument("--canonical-manifest", default=None)
 
     b = sub.add_parser("backup")
     b.add_argument("--cache-dir", required=True)
     b.add_argument("--dest", required=True)
     b.add_argument("--manifest", default=None)
     b.add_argument("--out", required=True)
+
+    k = sub.add_parser("locks")
+    k.add_argument("--cache-dir", required=True)
+    k.add_argument("--move-aside", action="store_true")
+    k.add_argument("--out", default=None)
 
     args = p.parse_args(argv)
 
@@ -234,8 +424,16 @@ def main(argv=None):
             raise SystemExit(1)
 
     elif args.command == "restore":
-        for path in restore(args.rebuild_dir, args.cache_dir, args.compare):
+        for path in restore(args.rebuild_dir, args.cache_dir, args.compare,
+                            allow_content_equivalent=args.allow_content_equivalent,
+                            new_manifest=args.new_manifest,
+                            canonical_manifest=args.canonical_manifest):
             print(f"[RESTORED] {path}")
+        if args.new_manifest:
+            print(f"new manifest: {args.new_manifest} (reference: {args.canonical_manifest})")
+
+    elif args.command == "locks":
+        report_locks(args)
 
     else:
         record = backup(args.cache_dir, args.dest, args.manifest)
@@ -248,6 +446,29 @@ def main(argv=None):
         for name in record.get("missing_from_source", []):
             print(f"[BACKUP] {name:<36s} MISSING from the source; not backed up")
         print(f"record: {args.out}")
+
+
+def report_locks(args):
+
+    try:
+        locks = (move_stale_locks(args.cache_dir) if args.move_aside
+                 else find_locks(args.cache_dir))
+        error = None
+    except RecoveryError as err:
+        locks, error = find_locks(args.cache_dir), str(err)
+
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump({"cache_dir": args.cache_dir, "locks": locks, "error": error}, f,
+                      indent=1)
+    if not locks:
+        print(f"[LOCKS] none in {args.cache_dir}")
+    for e in locks:
+        print(f"[LOCK {e['status']}] {e['file']}  heartbeat {e['heartbeat_utc']} "
+              f"({e['age_minutes']:.0f} min ago, pid {e.get('pid')})"
+              + (f"  -> moved to {e['moved_to']}" if "moved_to" in e else ""))
+    if error:
+        raise SystemExit(f"STOP: {error}")
 
 
 if __name__ == "__main__":

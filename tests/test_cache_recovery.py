@@ -1,7 +1,9 @@
 """
 E15 -- the canonical train and test cache files went missing on Drive:
 validation-only verification for evaluation, the rebuild comparison
-(EXACT / SAME_TEXT / DIFFERENT), exact-only restore, and the backup rule.
+(EXACT / CONTENT_EQUIVALENT / SAME_TEXT / DIFFERENT), restore (exact, or
+content-equivalent with a new manifest), the backup rule, and stale build
+locks (moved aside, never deleted; they never block a reader).
 
     python -m pytest tests/test_cache_recovery.py
 
@@ -12,6 +14,7 @@ import json
 import os
 import shutil
 import sys
+import time
 
 import pytest
 import torch
@@ -20,7 +23,7 @@ from config import cache_filename
 from tests.test_cache_determinism import ARC
 from tests.test_checkpoint_provenance import REPO_ROOT, smoke_cache  # noqa: F401
 from tests.test_step7_runs import canonical  # noqa: F401  (fixture)
-from training.dataset import safe_load_cache
+from training.dataset import QAIRDataset, safe_load_cache
 from training.manifest import file_sha256
 
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
@@ -131,27 +134,74 @@ def test_exact_rebuild(smoke_cache, tmp_path):
     assert r["verdict"] == "EXACT" and "tensor_comparison" not in r
 
 
-def test_other_torch_same_text_is_not_exact(smoke_cache, tmp_path):
+def test_other_torch_same_content_is_content_equivalent(smoke_cache, tmp_path):
     _, manifest = manifest_for(smoke_cache, tmp_path)
 
     r = cache_recovery.compare_split(SPLIT, rebuilt(smoke_cache, tmp_path, other_torch),
                                      manifest, canonical_dir=str(smoke_cache), arc_config=ARC)
 
-    assert r["verdict"] == "SAME_TEXT"
+    assert r["verdict"] == "CONTENT_EQUIVALENT"
     assert r["rebuilt_segments"][-1]["torch_version"] == "2.14.1+cu130"
     t = r["tensor_comparison"]
-    assert t["comparable"] and t["items_with_different_hypotheses"] == 0
-    assert all(v == 0.0 for v in t["max_abs_diff"].values() if v is not None)
+    n = t["n_rebuilt"]
+    assert t["comparable"] and t["items_with_identical_text"] == n
+    assert t["items_with_identical_structure"] == n
+    assert all(v == 0.0 for v in t["max_abs_diff"].values())
+    assert set(t["max_abs_diff"]) == {"H", "O", "Q", "llm_logprob"}
+    m = t["margin_statistic"]
+    assert m["items_same_correctness"] == n and m["rebuilt_correct"] == m["canonical_correct"]
 
 
-def test_different_text(smoke_cache, tmp_path):
+def test_without_the_canonical_file_same_text_is_all_that_can_be_shown(smoke_cache, tmp_path):
     _, manifest = manifest_for(smoke_cache, tmp_path)
 
-    r = cache_recovery.compare_split(SPLIT, rebuilt(smoke_cache, tmp_path, other_text),
-                                     manifest, canonical_dir=str(smoke_cache), arc_config=ARC)
+    r = cache_recovery.compare_split(SPLIT, rebuilt(smoke_cache, tmp_path, other_torch),
+                                     manifest, canonical_dir=None, arc_config=ARC)
 
-    assert r["verdict"] == "DIFFERENT"
-    assert r["tensor_comparison"]["items_with_different_hypotheses"] == 1
+    assert r["verdict"] == "SAME_TEXT" and "tensor_comparison" not in r
+    assert "only the text hash" in cache_recovery.format_compare([r])
+
+
+def nudge(field, eps):
+    def change(data):
+        other_torch(data)
+        data["samples"][0][field] = data["samples"][0][field] + eps
+    return change
+
+
+@pytest.mark.parametrize("field", ["H", "O", "Q", "llm_logprob"])
+def test_tensor_tolerance_is_1e_5(smoke_cache, tmp_path, field):
+    _, manifest = manifest_for(smoke_cache, tmp_path)
+    canonical_dir = str(smoke_cache)
+
+    small = cache_recovery.compare_split(
+        SPLIT, rebuilt(smoke_cache, tmp_path, nudge(field, 2e-6)), manifest,
+        canonical_dir=canonical_dir, arc_config=ARC)
+    assert small["verdict"] == "CONTENT_EQUIVALENT"
+
+    large = cache_recovery.compare_split(
+        SPLIT, rebuilt(smoke_cache, tmp_path, nudge(field, 1e-3)), manifest,
+        canonical_dir=canonical_dir, arc_config=ARC)
+    t = large["tensor_comparison"]
+    assert large["verdict"] == "SAME_TEXT" and not t["tensors_within_tolerance"]
+    assert t["max_abs_diff"][field] == pytest.approx(1e-3, rel=1e-2)
+    assert "EXCEEDED" in cache_recovery.format_compare([large])
+
+
+def test_changed_margin_correctness_is_not_equivalent(smoke_cache, tmp_path):
+    _, manifest = manifest_for(smoke_cache, tmp_path)
+
+    def flip(data):
+        other_torch(data)
+        s0 = data["samples"][0]
+        s0["polarity"] = -s0["polarity"]
+
+    r = cache_recovery.compare_split(SPLIT, rebuilt(smoke_cache, tmp_path, flip), manifest,
+                                     canonical_dir=str(smoke_cache), arc_config=ARC)
+
+    assert r["verdict"] == "SAME_TEXT"
+    assert r["tensor_comparison"]["items_with_identical_structure"] == \
+        r["tensor_comparison"]["n_rebuilt"] - 1
 
 
 def test_compare_cli_exits_nonzero_unless_exact(smoke_cache, tmp_path):
@@ -167,6 +217,11 @@ def test_compare_cli_exits_nonzero_unless_exact(smoke_cache, tmp_path):
         cache_recovery.main(args + ["--rebuild-dir",
                                     rebuilt(smoke_cache, tmp_path, other_torch)])
     assert json.loads(out.read_text())["results"][0]["verdict"] == "SAME_TEXT"
+
+    with pytest.raises(SystemExit):
+        cache_recovery.main(args + ["--canonical-dir", str(smoke_cache), "--rebuild-dir",
+                                    rebuilt(smoke_cache, tmp_path, other_torch)])
+    assert json.loads(out.read_text())["results"][0]["verdict"] == "CONTENT_EQUIVALENT"
 
 
 def write_compare(tmp_path, results):
@@ -193,6 +248,143 @@ def test_restore_only_exact_and_never_overwrites(smoke_cache, tmp_path):
 
     with pytest.raises(cache_recovery.RecoveryError, match="never overwrites"):
         cache_recovery.restore(rebuild, str(target), exact, arc_config=ARC)
+
+
+def test_content_equivalent_restore_needs_the_flag_and_writes_a_new_manifest(
+        smoke_cache, tmp_path):
+    manifest_path, manifest = manifest_for(smoke_cache, tmp_path)
+    rebuild = rebuilt(smoke_cache, tmp_path, other_torch)
+    r = cache_recovery.compare_split(SPLIT, rebuild, manifest, canonical_dir=str(smoke_cache),
+                                     arc_config=ARC)
+    assert r["verdict"] == "CONTENT_EQUIVALENT"
+    record = write_compare(tmp_path, [r])
+    target = tmp_path / "canonical"
+    target.mkdir()
+    new_manifest = str(tmp_path / "runs" / "cache_manifest_e15.json")
+
+    with pytest.raises(cache_recovery.RecoveryError, match="not EXACT"):
+        cache_recovery.restore(rebuild, str(target), record, arc_config=ARC)
+    with pytest.raises(cache_recovery.RecoveryError, match="--new-manifest"):
+        cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
+                               allow_content_equivalent=True)
+    assert not os.listdir(target)
+
+    copied = cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
+                                    allow_content_equivalent=True, new_manifest=new_manifest,
+                                    canonical_manifest=manifest_path)
+
+    saved = json.loads(open(new_manifest).read())
+    entry = saved["caches"][SPLIT]
+    assert entry["file_sha256"] == file_sha256(copied[0]) == r["file_sha256"]
+    assert entry["canonical_file_sha256"] == manifest["caches"][SPLIT]["file_sha256"]
+    assert entry["verdict"] == "CONTENT_EQUIVALENT"
+    assert saved["reference_manifest"] == manifest_path
+    assert saved["reference_manifest_sha256"] == file_sha256(manifest_path)
+    assert json.loads(open(manifest_path).read()) == manifest     # reference untouched
+
+    with pytest.raises(cache_recovery.RecoveryError, match="never overwrites"):
+        cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
+                               allow_content_equivalent=True, new_manifest=new_manifest,
+                               canonical_manifest=manifest_path)
+
+
+def test_content_equivalent_restore_refuses_same_text(smoke_cache, tmp_path):
+    manifest_path, manifest = manifest_for(smoke_cache, tmp_path)
+    rebuild = rebuilt(smoke_cache, tmp_path, other_torch)
+    r = cache_recovery.compare_split(SPLIT, rebuild, manifest, arc_config=ARC)   # no canonical
+    target = tmp_path / "canonical"
+    target.mkdir()
+
+    with pytest.raises(cache_recovery.RecoveryError, match="SAME_TEXT|train"):
+        cache_recovery.restore(rebuild, str(target), write_compare(tmp_path, [r]),
+                               arc_config=ARC, allow_content_equivalent=True,
+                               new_manifest=str(tmp_path / "m.json"),
+                               canonical_manifest=manifest_path)
+    assert not os.listdir(target)
+
+
+# ---------------------------------------------------------------------------
+# stale build locks (E15 update: Drive recovery restored three Oct-28 locks)
+# ---------------------------------------------------------------------------
+
+OCT_28 = time.mktime((2026, 10, 28, 14, 0, 0, 0, 0, -1))
+
+
+def write_lock(cache_dir, split, heartbeat, raw_index=0):
+    path = os.path.join(str(cache_dir), cache_filename(split, ARC) + ".lock")
+    with open(path, "w") as f:
+        json.dump({"pid": 4242, "heartbeat": heartbeat, "raw_index": raw_index}, f)
+    return path
+
+
+def test_stale_locks_are_reported_and_moved_aside_never_deleted(smoke_cache, tmp_path, capsys):
+    paths = [write_lock(smoke_cache, s, OCT_28) for s in ("train", "validation", "test")]
+    contents = {os.path.basename(p): open(p).read() for p in paths}
+    out = tmp_path / "locks.json"
+
+    cache_recovery.main(["locks", "--cache-dir", str(smoke_cache), "--move-aside",
+                         "--out", str(out)])
+
+    aside = os.path.join(str(smoke_cache), "_stale_locks")
+    assert not any(os.path.exists(p) for p in paths)
+    assert {n: open(os.path.join(aside, n)).read() for n in os.listdir(aside)} == contents
+    record = json.loads(out.read_text())
+    assert record["error"] is None and len(record["locks"]) == 3
+    assert all(e["status"] == "STALE" and e["heartbeat_utc"].startswith("2026-10-28")
+               for e in record["locks"])
+    assert capsys.readouterr().out.count("[LOCK STALE]") == 3
+
+    # The same lock restored again does not overwrite the first one moved aside.
+    write_lock(smoke_cache, "train", OCT_28, raw_index=7)
+    cache_recovery.move_stale_locks(str(smoke_cache))
+    assert len(os.listdir(aside)) == 4
+
+
+def test_live_lock_stops_and_nothing_is_moved(smoke_cache, tmp_path):
+    stale = write_lock(smoke_cache, "train", OCT_28)
+    live = write_lock(smoke_cache, "validation", time.time() - 60)
+
+    with pytest.raises(SystemExit, match="live build lock"):
+        cache_recovery.main(["locks", "--cache-dir", str(smoke_cache), "--move-aside"])
+
+    assert os.path.exists(stale) and os.path.exists(live)
+    assert not os.path.exists(os.path.join(str(smoke_cache), "_stale_locks"))
+
+
+def test_unreadable_lock_is_dated_by_its_mtime(smoke_cache):
+    path = os.path.join(str(smoke_cache), cache_filename("test", ARC) + ".lock")
+    with open(path, "w") as f:
+        f.write("not json")
+    os.utime(path, (OCT_28, OCT_28))
+
+    (lock,) = cache_recovery.find_locks(str(smoke_cache))
+    assert lock["unreadable"] and lock["status"] == "STALE"
+
+
+def test_locks_never_block_or_alter_a_reader(smoke_cache):
+    clean = QAIRDataset(split=SPLIT, cache_dir=str(smoke_cache), arc_config=ARC)
+    for split in ("train", "validation", "test"):
+        write_lock(smoke_cache, split, OCT_28)
+    write_lock(smoke_cache, "validation", time.time())          # even a live one
+
+    locked = QAIRDataset(split=SPLIT, cache_dir=str(smoke_cache), arc_config=ARC)
+    assert len(locked.samples) == len(clean.samples)
+    assert all(torch.equal(a["H"], b["H"]) for a, b in zip(locked.samples, clean.samples))
+
+
+def test_locks_never_block_the_cache_check(canonical):
+    cache_dir, manifest = canonical
+    for split in ("train", "validation", "test"):
+        write_lock(cache_dir, split, OCT_28)
+    assert set(step7_runs.verify_cache(cache_dir, manifest)) == {"train", "validation", "test"}
+
+
+def test_backup_skips_locks(smoke_cache, tmp_path):
+    write_lock(smoke_cache, "train", OCT_28)
+
+    record = cache_recovery.backup(str(smoke_cache), str(tmp_path / "backup"))
+
+    assert not any(e["file"].endswith(".lock") for e in record["files"])
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +435,8 @@ def test_cell9_verifies_validation_only_and_records_it():
     cell = next(c for c in code_cells() if "input_ablation_runs.py" in c)
 
     assert '"--splits", "validation"' in cell and '"--record"' in cell
+    assert cell.index('"locks", "--cache-dir", CACHE, "--move-aside"') < cell.index(
+        '"verify-cache"')
 
 
 def test_cell10_blocked_on_missing_train_and_never_switches_split():
@@ -252,14 +446,17 @@ def test_cell10_blocked_on_missing_train_and_never_switches_split():
     assert '"--split", "train"' in cell and '"--split", "validation"' not in cell
 
 
-def test_recovery_cell_gated_and_never_writes_the_canonical_folder():
-    cell = next(c for c in code_cells() if "CACHE_RECOVERY_APPROVED" in c)
+def test_recovery_cell_is_the_validation_probe_only():
+    cell = next(c for c in code_cells() if "VALIDATION_PROBE_APPROVED" in c)
 
-    assert "CACHE_RECOVERY_APPROVED = False" in cell
     assert 'BUILD_COMMIT = "44fc12a"' in cell
-    assert cell.index('"--splits", "validation"') < cell.index('"--splits", "train"]')
-    assert '"--cache-dir", REBUILD' in cell and '"--cache-dir", CACHE,' not in cell.split(
-        "restore")[0]
+    assert '"--splits", "validation"]' in cell
+    assert '"train"' not in cell and '"test"' not in cell
+    assert "restore" not in cell and "backup" not in cell
+    assert '"--canonical-dir", CACHE' in cell and '"--cache-dir", REBUILD' in cell
+    assert '"--cache-dir", CACHE,\n     "--move-aside"' in cell
+    assert "check=False" in cell                    # stops after the comparison, any verdict
+    assert cell.rstrip().endswith('to Claude Code.")')
 
 
 def test_backup_cell_exists():
