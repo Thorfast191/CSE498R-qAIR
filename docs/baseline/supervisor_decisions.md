@@ -46,6 +46,8 @@ becomes the code default, and the v46 baseline row stays in every table.
 | PD-13 | Research stopping rule | If no Tier 1 cache passes the evidence gate: report "no signal", stop architecture work, write up the negative result | D-10 (research part) |
 | PD-14 | Statistics (B6): comparison families | Two Holm families. Primary (PD-11): F0 vs {LLM option likelihood, LLM letter pick}, Holm over 2. Secondary: {A3 (v46), P0, P1} × the same two baselines, Holm over 6, reported but not used for the main claim. Per-seed exact McNemar; item-level paired bootstrap averaging the 3 seeds; PD-11's 3-seed rule alongside | D-11 (statistics part) |
 | PD-15 | Tier 1 staging order | T1c (attack verification) first: T1c → T1a → T1b → T1d. A deviation from the pre-registered order under PD-3, justified by the train/validation gate finding (implied η ≈ 0.9) | D-4 (order) |
+| PD-16 | T1c steps 2–3: verifier and regeneration | Approved as in `t1c_verifier_proposal.md`, conditional on train-audit η̂ ≥ 0.05; threshold log p(Yes) − log p(No) > 0 by default, Youden's J only with ≥ 20 labels per class (else stop and label 100 more train attacks); verifier stop rule; `stance_failed` baseline reported, flag never fed to the model outside the masking arm; blinded second audit (100 verified + 50 unverified) | D-4 (T1c) |
+| PD-17 | U1 pre-registered rule details | F0 decides, A3 reported; an AUROC CI wholly below 0.5 counts as not met. Recorded before the input-ablation result (Step 7 cell 9) is read | — (new item U1) |
 
 Every D-item in `improvement_plan.md` §2 now has a provisional decision.
 PD-7 to PD-12 were recorded 2026-10-19, after PD-1 to PD-6; PD-13 and the
@@ -249,6 +251,46 @@ PD-7 / PD-11 amendments later the same day.
   each a single-variable step behind its own flag; v46 generation stays
   the default cache.
 - *How to revert:* restore the PD-3 order before any Tier 1 cache is built.
+
+### PD-16 — T1c steps 2–3: verifier and regeneration, with conditions
+
+- *Status:* provisional — pending supervisor review. Decided by the user
+  2026-12-05, before the train audit was scored and before any verifier
+  code was written.
+- *Scope:* `docs/baseline/t1c_verifier_proposal.md` as written, with:
+  1. **Condition:** proceeds only if the train audit gives η̂ ≥ 0.05
+     (otherwise T1c is dropped, as pre-registered).
+  2. **Threshold (pre-registered default):** an attack passes iff
+     log p(Yes) − log p(No) > 0. Youden's J replaces it only if the 100
+     train labels have ≥ 20 rows in each class (`ARGUES_WRONG` and not);
+     otherwise **stop** and the user labels 100 more train attacks first.
+  3. **Verifier stop rule:** if the verifier's AUROC CI on the train labels
+     includes 0.5, T1c stops there; that is the finding.
+  4. **`stance_failed` leakage guard:** attacks on the correct option may
+     keep failing, so the flag may itself predict the answer. Report on
+     validation the baseline "pick the option whose attack is
+     `stance_failed`" with its accuracy against chance. The flag is never
+     fed to the model except in the separate masking arm.
+  5. **Second audit, blinded:** 100 verified + 50 unverified validation
+     attacks, shuffled together; the labeller does not know which are which.
+  6. `attack_audit.py score` reports the signed attack signal
+     p(`ARGUES_WRONG`) − p(`SUPPORTS`) with a 95% CI (implemented `66c554a`).
+- *Reason:* a data-driven threshold on fewer than 20 rows per class is
+  unstable; a fixed default avoids tuning on a handful of labels.
+- *How to revert:* before the verifier is run, edit this entry and the
+  proposal; afterwards any change is reported as post hoc.
+
+### PD-17 — U1 rule: F0 decides; CI below 0.5 is not met
+
+- *Status:* provisional — pending supervisor review. Decided by the user
+  2026-12-05, **recorded before the Step 7 cell 9 (input ablation) result is
+  read**.
+- *Rule (improvement_plan.md, U1):* U1 is dropped if, **for F0**, the AUROC
+  95% CI includes 0.5 for both collapse entropy and answer entropy. A CI
+  wholly below 0.5 (entropy higher on correct items) counts as **not met**.
+  So U1 proceeds only if at least one entropy has an F0 AUROC CI wholly
+  above 0.5. A3's numbers are reported and do not decide.
+- *How to revert:* only before the cell 9 output is read.
 
 ## After the supervisor's review
 

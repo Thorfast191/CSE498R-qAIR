@@ -1,6 +1,8 @@
 # T1c steps 2–3: attack verifier and regeneration — PROPOSAL (not implemented)
 
-Written 2026-12-05. **Status: awaiting the user's approval. No code exists.**
+Written 2026-12-05. **Status: approved by the user 2026-12-05 with the
+changes in "Decisions (2026-12-05)" below (PD-16), conditional on train-audit
+η̂ ≥ 0.05. Not implemented: waits for the audit score.**
 Plan item: `docs/baseline/improvement_plan.md`, T1c (PD-3, PD-15). Step 1,
 the manual η audit, is `scripts/attack_audit.py` with
 `docs/baseline/attack_audit_rubric.md` (`bb7adc8`).
@@ -42,9 +44,11 @@ stance, so it is a [HYPOTHESIS] the audit tests.
   attack prompt had, plus the attack. Nothing label-derived enters the
   cache.
 - **Threshold, calibrated only on the 100 labelled train rows:** pass iff
-  s ≥ τ; "pass" means `ARGUES_WRONG`. Pre-registered choice: τ maximises
-  Youden's J (sensitivity + specificity − 1) for detecting non-compliant
-  attacks (`SUPPORTS` or `NEUTRAL_OR_OFF_TOPIC`); ties go to the smaller τ.
+  s > τ; "pass" means `ARGUES_WRONG`. Pre-registered default (PD-16):
+  **τ = 0**. Only if each class has ≥ 20 of the 100 labels, τ instead
+  maximises Youden's J (sensitivity + specificity − 1) for detecting
+  non-compliant attacks (`SUPPORTS` or `NEUTRAL_OR_OFF_TOPIC`), ties to the
+  smaller τ; with fewer, stop and label 100 more train attacks.
   Report precision and recall of both classes with exact CIs, the verifier's
   AUROC with an item-bootstrap CI, and the confusion table.
 - **Pre-registered stop:** if the verifier's AUROC CI on the 100 train
@@ -53,7 +57,7 @@ stance, so it is a [HYPOTHESIS] the audit tests.
 
 ### 2. Regeneration
 
-- For each attack with s < τ: resample the **same attack prompt** (T = 0.7)
+- For each attack with s ≤ τ: resample the **same attack prompt** (T = 0.7)
   up to **R = 3** times, seed = f(GEN_SEED, raw index, hypothesis slot,
   round), re-verify each; keep the first that passes.
 - If none passes, keep the **original** attack and set its
@@ -188,12 +192,23 @@ A full cache (train + validation + test, 20,788 attacks) would take about
 1.3 h for verification plus up to about 4.5 h of regeneration and re-verification in the worst
 case. That is a separate decision, only after the gate passes.
 
-## Decisions needed
+## Decisions (2026-12-05, the user; PD-16) — these override the text above
 
-1. Approve steps 2–3 as above (prompt, Youden τ, R = 3, keep the original
-   on failure, staging copied from the Tier 0 validation cache, gate =
-   164/570 and McNemar p < 0.05). Recommendation: approve, once the train
-   audit has η̂ ≥ 0.05.
-2. The blinded mixed second audit (100 verified + 50 unverified).
-   Recommendation: yes.
-3. The verifier-AUROC stop rule. Recommendation: yes.
+1. **Approved**, conditional on train-audit η̂ ≥ 0.05.
+   - **Threshold:** pre-registered default **s > 0** (log p(Yes) −
+     log p(No) > 0). Youden's J (as in §1) is used only if each class has
+     ≥ 20 of the 100 train labels; otherwise **stop** and the user labels
+     100 more train attacks before any threshold is chosen.
+   - **`stance_failed` may itself predict the answer** (attacks on the
+     correct option may keep failing). The gate step also reports, on
+     validation, the baseline "pick the option whose attack is
+     `stance_failed`" (ties and items with no or several flagged options
+     handled by a rule fixed in code before the build is run), with its
+     accuracy against per-item chance. The flag is **never** fed to the
+     model except in the separate masking arm.
+   - `attack_audit.py score` reports the signed attack signal
+     p(`ARGUES_WRONG`) − p(`SUPPORTS`) with a 95% CI (`66c554a`).
+2. **Blinded second audit approved:** 100 verified + 50 unverified
+   validation attacks, shuffled together.
+3. **Verifier stop rule approved:** stop T1c if the verifier's AUROC CI on
+   the train labels includes 0.5.

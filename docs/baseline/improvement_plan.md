@@ -327,6 +327,16 @@ per-component accuracy effects it did not measure.
   towards phrasings the verifier likes.
 - **Supervisor approval:** **Yes** (filtering or regeneration). Provisional
   decision PD-3: flagged separate arm.
+- **Steps 2–3 approved by the user (2026-12-05, PD-16)**, conditional on
+  train-audit η̂ ≥ 0.05; design in `t1c_verifier_proposal.md`. Changes to
+  step 2 above: the threshold defaults to log p(Yes) − log p(No) > 0 and is
+  replaced by Youden's J only if each class has ≥ 20 of the 100 train
+  labels (otherwise stop and label 100 more train attacks); T1c stops if the
+  verifier's AUROC CI on the train labels includes 0.5. Added: the
+  validation baseline "pick the option whose attack is `stance_failed`" is
+  reported (the flag may itself carry the answer), and the flag reaches the
+  model only in the separate masking arm. η after is measured on a blinded
+  mix of 100 verified + 50 unverified validation attacks.
 
 ### T1d — 2–3 samples per hypothesis
 
@@ -694,12 +704,12 @@ after Tiers 2/3 (and 3b), on a cache that passes the Tier 1 gate.
   arm, collapse entropy and answer (option) entropy: mean entropy of correct
   vs wrong items, AUROC for predicting an error with an item-bootstrap 95% CI,
   and the risk-coverage curve with AURC.
-- **Pre-registered rule (2026-12-05).** If the AUROC's 95% CI includes 0.5 for
-  **both** entropies, U1 is dropped. Two points the rule leaves open, for the
-  user to decide before the result is read: (i) which arm it is applied to
-  (recommendation: F0, the PD-11 primary arm, with A3 reported); (ii) a CI
-  wholly *below* 0.5 excludes 0.5 but means entropy is higher on correct
-  items, which inverts the trigger (recommendation: count that as not met).
+- **Pre-registered rule (2026-12-05; details PD-17, recorded before the
+  result was read).** U1 is decided on **F0**; A3 is reported only. If F0's
+  AUROC 95% CI includes 0.5 for **both** entropies, U1 is dropped. A CI
+  wholly *below* 0.5 (entropy higher on correct items, which inverts the
+  trigger) counts as **not met**. U1 proceeds only if at least one entropy's
+  F0 AUROC CI lies wholly above 0.5.
 - **Suggested ablation (one variable).** Entropy-triggered budget vs the same
   budget spent on **random** items: same number of triggered items, same
   number of added arguments per item, same items scored, paired by item on
