@@ -81,8 +81,11 @@ Justification, stated before labelling:
    the rate of attacks that *support* their option. A neutral attack
    contributes about zero evidence rather than reversed evidence
    [ASSUMPTION]. So `score` also reports the `SUPPORTS` rate with its own
-   exact CI and the signal factor P(`ARGUES_WRONG`) − P(`SUPPORTS`), which
-   equals 1 − 2η when no row is neutral. Neither replaces η for the rule.
+   exact CI, and the signed attack signal P(`ARGUES_WRONG`) − P(`SUPPORTS`)
+   with a 95% CI (decision 2026-12-05; percentile bootstrap over rows, 10,000
+   resamples, seed 0, since a difference of two multinomial proportions has
+   no exact binomial interval). It equals 1 − 2η when no row is neutral.
+   Neither replaces η for the rule.
 
 **Pre-registered rule (improvement_plan.md, T1c):** if η̂ < 0.05, T1c is
 dropped as immaterial.

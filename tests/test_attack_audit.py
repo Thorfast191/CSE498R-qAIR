@@ -76,6 +76,8 @@ def test_score_counts_neutral_in_eta(tmp_path):
     assert r["eta_ci"] == pytest.approx(attack_audit.clopper_pearson(20, 100))
     assert r["supports_rate"] == pytest.approx(0.15)
     assert r["signal_factor"] == pytest.approx(0.65)
+    lo, hi = r["signal_ci"]
+    assert lo < 0.65 < hi and -1 <= lo and hi <= 1
     assert not r["t1c_dropped"]
     assert "T1c continues" in attack_audit.format_score(r)
 
@@ -186,3 +188,16 @@ def test_sample_on_cache_writes_csv_and_meta_and_never_overwrites(tmp_path, smok
 
     with pytest.raises(FileExistsError):
         attack_audit.sample(str(smoke_cache), "train", 123, out, n=20, arc_config=ARC)
+
+
+def test_signed_signal_ci_is_seeded_and_brackets_the_estimate():
+    signs = [1] * 60 + [0] * 10 + [-1] * 30
+
+    ci = attack_audit.signed_signal_ci(signs, n_boot=2000)
+
+    assert ci == attack_audit.signed_signal_ci(signs, n_boot=2000)
+    assert ci[0] < 0.30 < ci[1]
+    # Var of one row = E[x^2] - 0.3^2 = 0.9 - 0.09; SE over 100 rows ~ 0.09,
+    # so the 95% interval is about 0.30 +/- 0.18.
+    assert ci[1] - ci[0] == pytest.approx(2 * 1.96 * (0.81 / 100) ** 0.5, abs=0.04)
+    assert attack_audit.signed_signal_ci([1] * 20, n_boot=200) == (1.0, 1.0)
