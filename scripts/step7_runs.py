@@ -74,14 +74,24 @@ def check_protocol(cfg=config):
         raise Step7Error(f"config differs from the Step 7 protocol {PROTOCOL}: {wrong}")
 
 
-def verify_cache(cache_dir, manifest_path, arc_config=ARC_CONFIG):
-    """{split: sha256} of the cache files, after checking them against the manifest."""
+def verify_cache(cache_dir, manifest_path, arc_config=ARC_CONFIG, splits=None):
+    """
+    {split: sha256} of the cache files, after checking them against the
+    manifest. splits: the splits to check (default all three; training and
+    the baselines always check all three).
+    """
 
     with open(manifest_path) as f:
         manifest = json.load(f)
 
+    splits = list(CANONICAL_SHA256_PREFIX) if splits is None else list(splits)
+    unknown = [s for s in splits if s not in CANONICAL_SHA256_PREFIX]
+    if unknown:
+        raise Step7Error(f"unknown split(s) {unknown}")
+
     hashes, problems = {}, []
-    for split, prefix in CANONICAL_SHA256_PREFIX.items():
+    for split in splits:
+        prefix = CANONICAL_SHA256_PREFIX[split]
         recorded = manifest["caches"][split]["file_sha256"]
         if not recorded.startswith(prefix):
             problems.append(f"{split}: the manifest records {recorded[:16]}, "
@@ -231,6 +241,17 @@ def run_baselines(cache_dir, out_dir, manifest_path, runner=call):
         runner(baseline_command(mode, cache_dir, out_dir))
 
 
+def unverified_splits(cache_dir, splits, arc_config=ARC_CONFIG):
+    """{split: why it was not verified} for every canonical split not in splits."""
+
+    return {
+        split: ("file missing" if not os.path.exists(
+                    os.path.join(cache_dir, cache_filename(split, arc_config)))
+                else "present, not checked")
+        for split in CANONICAL_SHA256_PREFIX if split not in splits
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -238,6 +259,11 @@ def main(argv=None):
     p = sub.add_parser("verify-cache")
     p.add_argument("--cache-dir", required=True)
     p.add_argument("--manifest", required=True)
+    p.add_argument("--splits", nargs="+", default=None,
+                   help="check only these splits (evaluation that reads one split); "
+                        "default all three")
+    p.add_argument("--record", default=None,
+                   help="write the verified and not-verified splits to this JSON file")
 
     p = sub.add_parser("status")
     p.add_argument("--ckpt-dir", required=True)
@@ -257,8 +283,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.command == "verify-cache":
-        for split, sha in verify_cache(args.cache_dir, args.manifest).items():
+        splits = args.splits or list(CANONICAL_SHA256_PREFIX)
+        hashes = verify_cache(args.cache_dir, args.manifest, splits=splits)
+        skipped = unverified_splits(args.cache_dir, splits)
+        for split, sha in hashes.items():
             print(f"[CACHE OK] {split:<10s} {sha}")
+        for split, why in skipped.items():
+            print(f"[CACHE NOT VERIFIED] {split:<10s} {why}")
+        if args.record:
+            with open(args.record, "w") as f:
+                json.dump({"manifest": args.manifest, "cache_dir": args.cache_dir,
+                           "verified": hashes, "not_verified": skipped}, f, indent=1)
     elif args.command == "status":
         os.makedirs(args.ckpt_dir, exist_ok=True)
         print(format_status(*status(args.ckpt_dir, args.baselines_dir)))
