@@ -679,6 +679,53 @@ the same as item T3b above (the ρ = π/2 init arm); it is a separate readout.
 
 ---
 
+## U1 — uncertainty-triggered evidence (PROPOSED 2026-12-05; the user's idea; needs approval)
+
+**Status.** Proposed item, not scheduled and not implemented. **Placement:**
+after Tiers 2/3 (and 3b), on a cache that passes the Tier 1 gate.
+
+- **Idea (the user's).** When the jury (the collapse over the K hypotheses) is
+  uncertain about an item, **add** arguments for that item from a fixed extra
+  budget, never replacing the existing ones; or abstain. Certain items keep
+  their K = 2N hypotheses unchanged.
+- **Precondition (measured first, no model change).** The model's uncertainty
+  must predict its errors on **validation**. The Tier 0 input-ablation
+  diagnostic (`scripts/input_ablation_runs.py`, commit `b819ddc`) reports, per
+  arm, collapse entropy and answer (option) entropy: mean entropy of correct
+  vs wrong items, AUROC for predicting an error with an item-bootstrap 95% CI,
+  and the risk-coverage curve with AURC.
+- **Pre-registered rule (2026-12-05).** If the AUROC's 95% CI includes 0.5 for
+  **both** entropies, U1 is dropped. Two points the rule leaves open, for the
+  user to decide before the result is read: (i) which arm it is applied to
+  (recommendation: F0, the PD-11 primary arm, with A3 reported); (ii) a CI
+  wholly *below* 0.5 excludes 0.5 but means entropy is higher on correct
+  items, which inverts the trigger (recommendation: count that as not met).
+- **Suggested ablation (one variable).** Entropy-triggered budget vs the same
+  budget spent on **random** items: same number of triggered items, same
+  number of added arguments per item, same items scored, paired by item on
+  validation (exact McNemar and the item bootstrap). Without the random arm,
+  any gain could come from the extra evidence alone, not from where it was
+  spent. Abstention is reported as a risk-coverage curve, overlapping T3c.
+- **Shape [DERIVED from the design, not implemented].** An item with b added
+  arguments has K = 2N + b; the batch pads to K_max = 2N + b_max and the
+  existing (B, K) hypothesis mask marks the real rows: H (B, 2N, D) →
+  (B, 2N + b_max, D), polarity and align extended with it. Checkpoint shapes
+  are unchanged (the model is permutation-invariant over hypotheses
+  [ASSUMPTION: to be checked against the persistent reasoner and validator]).
+- **Risks.** The added arguments come from the same generator, so they may
+  repeat what the uncertain item already has (T1d's limit). Training on fixed
+  K and evaluating on variable K is a distribution shift. The entropy of a
+  near-uniform collapse (C7) may carry little per-item information, which is
+  what the precondition tests. Abstention can make a weak model look good;
+  coverage is always reported next to accuracy.
+- **T4 cost [ASSUMPTION].** A pre-generated pool of b_max extra arguments per
+  validation item (570 × b_max generations) makes the triggered and random
+  arms cheap to compare; generation time scales as in T1d.
+- **Supervisor approval:** **Yes** (changes the model's input evidence; adds
+  an abstention arm).
+
+---
+
 ## Tier 4 — bottleneck (C4, C5; all need approval; provisionally deferred, PD-6)
 
 ### T4a — C4 encoder options
@@ -759,6 +806,8 @@ Tier 2: T2a (A7) → T2b (budget) → T2c (scalar LR) → T2d (re-measure C6/C7)
 Tier 3: T3a (signed readout) ∥ T3b (π/2 vs π, pre-registered) ∥ T3c (risk–coverage)
           │
 Tier 3b: path Hamiltonian H0 → H1 → H2 (+ H2s, H1-sym, H1-GS), pre-registered; gate-passing cache only
+          │
+U1 (proposed 2026-12-05): uncertainty-triggered evidence, only if entropy predicts errors on validation
           │
 Tier 4: T4a probes → T4a training for options that pass ∥ T4b
 ```
