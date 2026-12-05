@@ -3,7 +3,7 @@ Step 7 -- the Tier 0 ARC-Easy runs: v46/A3, F0, P0, P1 x seeds 0/1/2 under
 the PD-7 / PD-10 protocol (at most 20 epochs, patience 5, deterministic),
 plus the LLM baselines on test, in Colab sessions of at most ~4 h on a T4.
 
-    python scripts/step7_runs.py verify-cache --cache-dir C --manifest M
+    python scripts/step7_runs.py verify-cache --cache-dir C --manifest M [--restored-manifest R]
     python scripts/step7_runs.py status --ckpt-dir D --baselines-dir B
     python scripts/step7_runs.py train --session 1 --cache-dir C --ckpt-dir D --manifest M
     python scripts/step7_runs.py baselines --cache-dir C --out-dir B --manifest M
@@ -74,15 +74,27 @@ def check_protocol(cfg=config):
         raise Step7Error(f"config differs from the Step 7 protocol {PROTOCOL}: {wrong}")
 
 
-def verify_cache(cache_dir, manifest_path, arc_config=ARC_CONFIG, splits=None):
+def verify_cache(cache_dir, manifest_path, arc_config=ARC_CONFIG, splits=None,
+                 restored_manifest=None):
     """
     {split: sha256} of the cache files, after checking them against the
     manifest. splits: the splits to check (default all three; training and
     the baselines always check all three).
+
+    restored_manifest (E15, PD-18): the manifest written by
+    `cache_recovery.py restore`. A split it records as restored is checked
+    on content instead: its file hashes to the restored manifest's record,
+    and its question/option/hypothesis text hash, recomputed from the file,
+    equals the canonical manifest's. Every other split must still be the
+    canonical file.
     """
 
     with open(manifest_path) as f:
         manifest = json.load(f)
+
+    if restored_manifest is not None:
+        return verify_restored_cache(cache_dir, manifest_path, manifest, restored_manifest,
+                                     arc_config, splits)
 
     splits = list(CANONICAL_SHA256_PREFIX) if splits is None else list(splits)
     unknown = [s for s in splits if s not in CANONICAL_SHA256_PREFIX]
@@ -110,6 +122,57 @@ def verify_cache(cache_dir, manifest_path, arc_config=ARC_CONFIG, splits=None):
 
     if problems:
         raise Step7Error("the cache is not the canonical Tier 0 cache:\n  "
+                         + "\n  ".join(problems))
+    return hashes
+
+
+def verify_restored_cache(cache_dir, manifest_path, manifest, restored_path, arc_config,
+                          splits):
+    from training.dataset import hypotheses_sha256, safe_load_cache
+
+    with open(restored_path) as f:
+        restored = json.load(f)
+    if restored.get("reference_manifest_sha256") != file_sha256(manifest_path):
+        raise Step7Error(f"{restored_path} does not reference the canonical manifest "
+                         f"{manifest_path}")
+
+    splits = list(CANONICAL_SHA256_PREFIX) if splits is None else list(splits)
+    unknown = [s for s in splits if s not in CANONICAL_SHA256_PREFIX]
+    if unknown:
+        raise Step7Error(f"unknown split(s) {unknown}")
+
+    hashes, problems = {}, []
+    for split in splits:
+        canonical = manifest["caches"][split]
+        if not canonical["file_sha256"].startswith(CANONICAL_SHA256_PREFIX[split]):
+            problems.append(f"{split}: the canonical manifest records "
+                            f"{canonical['file_sha256'][:16]}, not "
+                            f"{CANONICAL_SHA256_PREFIX[split]}")
+            continue
+        entry = restored["caches"].get(split)
+        path = os.path.join(cache_dir, cache_filename(split, arc_config))
+        if not os.path.exists(path):
+            problems.append(f"{split}: {path} does not exist")
+            continue
+
+        hashes[split] = file_sha256(path)
+        if entry is None or entry.get("verdict") in (None, "CANONICAL"):
+            if hashes[split] != canonical["file_sha256"]:
+                problems.append(f"{split}: {path} hashes to {hashes[split][:16]}, the "
+                                f"canonical manifest records {canonical['file_sha256'][:16]}")
+            continue
+
+        if hashes[split] != entry["file_sha256"]:
+            problems.append(f"{split}: {path} hashes to {hashes[split][:16]}, the restored "
+                            f"manifest records {entry['file_sha256'][:16]}")
+            continue
+        text = hypotheses_sha256(safe_load_cache(path)["samples"])
+        if text != canonical.get("hypotheses_sha256"):
+            problems.append(f"{split}: text hash {text[:16]} differs from the canonical "
+                            f"{str(canonical.get('hypotheses_sha256'))[:16]}")
+
+    if problems:
+        raise Step7Error("the cache is not the (restored) canonical Tier 0 cache:\n  "
                          + "\n  ".join(problems))
     return hashes
 
@@ -264,6 +327,9 @@ def main(argv=None):
                         "default all three")
     p.add_argument("--record", default=None,
                    help="write the verified and not-verified splits to this JSON file")
+    p.add_argument("--restored-manifest", default=None,
+                   help="E15 (PD-18): the manifest written by cache_recovery.py restore; "
+                        "restored splits are checked on content")
 
     p = sub.add_parser("status")
     p.add_argument("--ckpt-dir", required=True)
@@ -284,7 +350,8 @@ def main(argv=None):
 
     if args.command == "verify-cache":
         splits = args.splits or list(CANONICAL_SHA256_PREFIX)
-        hashes = verify_cache(args.cache_dir, args.manifest, splits=splits)
+        hashes = verify_cache(args.cache_dir, args.manifest, splits=splits,
+                              restored_manifest=args.restored_manifest)
         skipped = unverified_splits(args.cache_dir, splits)
         for split, sha in hashes.items():
             print(f"[CACHE OK] {split:<10s} {sha}")
@@ -292,7 +359,9 @@ def main(argv=None):
             print(f"[CACHE NOT VERIFIED] {split:<10s} {why}")
         if args.record:
             with open(args.record, "w") as f:
-                json.dump({"manifest": args.manifest, "cache_dir": args.cache_dir,
+                json.dump({"manifest": args.manifest,
+                           "restored_manifest": args.restored_manifest,
+                           "cache_dir": args.cache_dir,
                            "verified": hashes, "not_verified": skipped}, f, indent=1)
     elif args.command == "status":
         os.makedirs(args.ckpt_dir, exist_ok=True)

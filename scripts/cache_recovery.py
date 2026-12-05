@@ -3,7 +3,9 @@ E15 -- recovering and backing up the canonical Tier 0 cache.
 
     python scripts/cache_recovery.py compare --rebuild-dir R --manifest M --splits validation \\
         [--canonical-dir C] --out compare.json
-    python scripts/cache_recovery.py restore --rebuild-dir R --cache-dir C --compare compare.json
+    python scripts/cache_recovery.py restore --rebuild-dir R --cache-dir C --compare compare.json \\
+        [--accept text-match --probe compare_validation.json --new-manifest N \\
+         --canonical-manifest M]
     python scripts/cache_recovery.py backup --cache-dir C --dest D [--manifest M] --out record.json
     python scripts/cache_recovery.py locks --cache-dir C [--move-aside] [--out record.json]
 
@@ -32,11 +34,13 @@ is then made on content. Content can be compared only while the canonical
 file of the split exists (validation; E15). Exit status is 0 only if every
 split is EXACT.
 
-`restore` copies rebuilt .pt files into the canonical directory only when
-the compare record says EXACT for each of them (or, with
---allow-content-equivalent and --new-manifest, CONTENT_EQUIVALENT: the
-canonical manifest stays the reference and a new manifest with the rebuilt
-files' hashes is written alongside it), and never over an existing file.
+`restore` copies rebuilt .pt files into the canonical directory, never
+over an existing file, and only if every split passes (otherwise nothing
+is copied): --accept exact (default) needs EXACT; content-equivalent also
+takes CONTENT_EQUIVALENT (option c); text-match also takes SAME_TEXT whose
+text hash equals the canonical manifest's, after a CONTENT_EQUIVALENT
+validation probe (PD-18, 2026-12-06; --probe). Beyond exact, the canonical
+manifest stays the reference and a new manifest is written alongside it.
 
 `backup` copies every cache file (`*.pt`, `*.pt.header.json`) to a second
 location, checks the sha256 of every copy against its source, and writes a
@@ -70,7 +74,8 @@ sys.path.insert(0, REPO_ROOT)
 
 from config import cache_filename  # noqa: E402
 from evaluation.baselines import evidence_vote  # noqa: E402
-from training.dataset import QAIRDataset, safe_load_cache  # noqa: E402
+from training.dataset import (QAIRDataset, header_path, hypotheses_sha256,  # noqa: E402
+                              safe_load_cache)
 from training.manifest import file_sha256  # noqa: E402
 
 ARC_CONFIG = "ARC-Easy"
@@ -79,6 +84,15 @@ TEXT_FIELDS = ("question", "options", "hypotheses")
 STRUCTURE_FIELDS = ("hyp_option", "polarity", "is_fallback", "y")
 CONTENT_TOLERANCE = 1e-5          # option (c), 2026-12-05
 STALE_LOCK_DIR = "_stale_locks"
+ORIGINAL_HEADER_DIR = "_e15_original_headers"
+
+# What restore accepts: exact; option (c); PD-18 (text hash equal to the
+# canonical manifest's, after a CONTENT_EQUIVALENT or EXACT validation probe).
+ACCEPT = {
+    "exact": {"EXACT"},
+    "content-equivalent": {"EXACT", "CONTENT_EQUIVALENT"},
+    "text-match": {"EXACT", "CONTENT_EQUIVALENT", "SAME_TEXT"},
+}
 
 
 class RecoveryError(RuntimeError):
@@ -157,7 +171,11 @@ def compare_split(split, rebuild_dir, manifest, canonical_dir=None, arc_config=A
         raise RecoveryError(f"{split}: {path} is an incomplete cache")
 
     sha = file_sha256(path)
-    text_sha = data.get("hypotheses_sha256")
+    stored = data.get("hypotheses_sha256")
+    text_sha = hypotheses_sha256(data["samples"])
+    if stored is not None and stored != text_sha:
+        raise RecoveryError(f"{split}: {path} stores text hash {stored[:16]} but its samples "
+                            f"hash to {text_sha[:16]}")
     result = {
         "split": split,
         "file_sha256": sha,
@@ -236,58 +254,125 @@ def format_compare(results):
     return "\n".join(lines)
 
 
-def restore(rebuild_dir, cache_dir, compare_path, arc_config=ARC_CONFIG,
-            allow_content_equivalent=False, new_manifest=None, canonical_manifest=None):
+def probe_passed(probe_path):
+    """Whether a compare record has validation EXACT or CONTENT_EQUIVALENT."""
+
+    with open(probe_path) as f:
+        results = json.load(f)["results"]
+    return any(r["split"] == "validation" and r["verdict"] in ("EXACT", "CONTENT_EQUIVALENT")
+               for r in results)
+
+
+def move_aside(path, folder):
+    """Moves path into folder (created), never over a file; returns the new path."""
+
+    os.makedirs(folder, exist_ok=True)
+    dst = os.path.join(folder, os.path.basename(path))
+    k = 1
+    while os.path.exists(dst):
+        dst = os.path.join(folder, f"{os.path.basename(path)}.{k}")
+        k += 1
+    shutil.move(path, dst)
+    return dst
+
+
+def restore(rebuild_dir, cache_dir, compare_path, arc_config=ARC_CONFIG, accept="exact",
+            new_manifest=None, canonical_manifest=None, probe=None):
     """
-    Copies each rebuilt split into cache_dir; returns the copied paths.
-    EXACT only, unless allow_content_equivalent (option c): then
-    CONTENT_EQUIVALENT is accepted too, and new_manifest is written with the
-    copied files' hashes, the canonical manifest staying the reference.
+    Copies each rebuilt split of the compare record into cache_dir and
+    returns the copied paths. Every check runs before anything is copied: a
+    split that fails stops the restore with nothing copied.
+
+      accept="exact"               EXACT only;
+      accept="content-equivalent"  also CONTENT_EQUIVALENT (option c);
+      accept="text-match"          also SAME_TEXT, i.e. the text hash equals
+                                   the canonical manifest's (PD-18), and only
+                                   after a validation probe (`probe`, a
+                                   compare record) was EXACT or
+                                   CONTENT_EQUIVALENT.
+
+    Beyond "exact", new_manifest is written next to the canonical manifest
+    (which stays the reference): the restored splits with their hashes and
+    verdicts, plus every other split of the canonical manifest whose file in
+    cache_dir is the canonical file. A restored split's old header sidecar
+    is moved to _e15_original_headers/ and the rebuilt one copied in, so the
+    header describes the file next to it.
     """
 
+    if accept not in ACCEPT:
+        raise RecoveryError(f"accept is one of {sorted(ACCEPT)}")
     with open(compare_path) as f:
         results = json.load(f)["results"]
 
-    accepted = {"EXACT", "CONTENT_EQUIVALENT"} if allow_content_equivalent else {"EXACT"}
-    refused = [r["split"] for r in results if r["verdict"] not in accepted]
+    refused = [f"{r['split']} ({r['verdict']})" for r in results
+               if r["verdict"] not in ACCEPT[accept]
+               or (r["verdict"] == "SAME_TEXT"
+                   and r["hypotheses_sha256"] != r["manifest_hypotheses_sha256"])]
     if refused or not results:
-        raise RecoveryError(f"refusing to restore: not {' or '.join(sorted(accepted))}: "
+        raise RecoveryError(f"refusing to restore ({accept}); nothing copied: "
                             f"{refused or 'no splits'}")
-    if allow_content_equivalent and not (new_manifest and canonical_manifest):
-        raise RecoveryError("a content-equivalent restore needs --new-manifest and "
+    if accept != "exact" and not (new_manifest and canonical_manifest):
+        raise RecoveryError(f"a {accept} restore needs --new-manifest and "
                             "--canonical-manifest")
+    if accept == "text-match" and not (probe and probe_passed(probe)):
+        raise RecoveryError("a text-match restore needs a validation probe record that is "
+                            "EXACT or CONTENT_EQUIVALENT (--probe)")
     if new_manifest and os.path.exists(new_manifest):
         raise RecoveryError(f"{new_manifest} exists; restore never overwrites")
 
     for r in results:
-        dst = os.path.join(cache_dir, cache_filename(r["split"], arc_config))
+        name = cache_filename(r["split"], arc_config)
+        dst = os.path.join(cache_dir, name)
         if os.path.exists(dst):
             raise RecoveryError(f"{dst} exists; restore never overwrites")
+        if file_sha256(os.path.join(rebuild_dir, name)) != r["file_sha256"]:
+            raise RecoveryError(f"{os.path.join(rebuild_dir, name)} changed since the compare")
 
-    copied, entries = [], {}
+    kept = {}
+    if new_manifest:
+        reference = load_manifest(canonical_manifest)
+        restored = {r["split"] for r in results}
+        for split, c in reference["caches"].items():
+            path = os.path.join(cache_dir, cache_filename(split, arc_config))
+            if split in restored or not os.path.exists(path):
+                continue
+            if file_sha256(path) != c["file_sha256"]:
+                raise RecoveryError(f"{path} is not the canonical file; nothing copied")
+            kept[split] = {"path": path, "file_sha256": c["file_sha256"],
+                           "hypotheses_sha256": c.get("hypotheses_sha256"),
+                           "verdict": "CANONICAL", "canonical_file_sha256": c["file_sha256"]}
+
+    copied, entries = [], dict(kept)
     for r in results:
         name = cache_filename(r["split"], arc_config)
         src, dst = os.path.join(rebuild_dir, name), os.path.join(cache_dir, name)
-        if file_sha256(src) != r["file_sha256"]:
-            raise RecoveryError(f"{src} changed since the compare")
         shutil.copy2(src, dst)
         if file_sha256(dst) != r["file_sha256"]:
             os.remove(dst)
             raise RecoveryError(f"copy of {src} does not hash to the compare record; removed")
         copied.append(dst)
-        entries[r["split"]] = {"path": dst, "file_sha256": r["file_sha256"],
-                               "hypotheses_sha256": r["hypotheses_sha256"],
-                               "verdict": r["verdict"],
-                               "canonical_file_sha256": r["manifest_file_sha256"],
-                               "generation": {"segments": r["rebuilt_segments"]}}
+        entry = {"path": dst, "file_sha256": r["file_sha256"],
+                 "hypotheses_sha256": r["hypotheses_sha256"], "verdict": r["verdict"],
+                 "canonical_file_sha256": r["manifest_file_sha256"],
+                 "canonical_hypotheses_sha256": r["manifest_hypotheses_sha256"],
+                 "generation": {"segments": r["rebuilt_segments"]}}
+        if accept != "exact":
+            if os.path.exists(header_path(dst)):
+                entry["original_header_moved_to"] = move_aside(
+                    header_path(dst), os.path.join(cache_dir, ORIGINAL_HEADER_DIR))
+            if os.path.exists(header_path(src)):
+                shutil.copy2(header_path(src), header_path(dst))
+                entry["header_sha256"] = file_sha256(header_path(dst))
+        entries[r["split"]] = entry
 
     if new_manifest:
         os.makedirs(os.path.dirname(os.path.abspath(new_manifest)), exist_ok=True)
         with open(new_manifest, "w") as f:
-            json.dump({"kind": "E15 content-equivalent restore (option c)",
-                       "reference_manifest": canonical_manifest,
+            json.dump({"kind": f"E15 restore ({accept}; PD-18)" if accept == "text-match"
+                       else f"E15 restore ({accept})",
+                       "accept": accept, "reference_manifest": canonical_manifest,
                        "reference_manifest_sha256": file_sha256(canonical_manifest),
-                       "compare": compare_path, "rebuild_dir": rebuild_dir,
+                       "compare": compare_path, "probe": probe, "rebuild_dir": rebuild_dir,
                        "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                        "caches": entries}, f, indent=1)
     return copied
@@ -327,30 +412,25 @@ def move_stale_locks(cache_dir, now=None):
         raise RecoveryError(f"live build lock(s) in {cache_dir}: {live}; a build may be "
                             "running there. Nothing was moved.")
 
-    aside = os.path.join(cache_dir, STALE_LOCK_DIR)
     for e in locks:
-        os.makedirs(aside, exist_ok=True)
-        dst = os.path.join(aside, e["file"])
-        k = 1
-        while os.path.exists(dst):
-            dst = os.path.join(aside, f"{e['file']}.{k}")
-            k += 1
-        shutil.move(os.path.join(cache_dir, e["file"]), dst)
-        e["moved_to"] = dst
+        e["moved_to"] = move_aside(os.path.join(cache_dir, e["file"]),
+                                   os.path.join(cache_dir, STALE_LOCK_DIR))
     return locks
 
 
-def backup(cache_dir, dest, manifest_path=None):
+def backup(cache_dir, dest, manifest_path=None, restored_manifest_path=None):
     """Copies every cache file to dest and returns the hash record."""
 
     manifest = load_manifest(manifest_path) if manifest_path else None
+    restored = load_manifest(restored_manifest_path) if restored_manifest_path else None
     files = sorted(glob.glob(os.path.join(cache_dir, "*.pt"))
                    + glob.glob(os.path.join(cache_dir, "*.pt.header.json")))
     if not files:
         raise RecoveryError(f"no cache files in {cache_dir}")
 
     os.makedirs(dest, exist_ok=True)
-    record = {"source": cache_dir, "dest": dest, "manifest": manifest_path, "files": []}
+    record = {"source": cache_dir, "dest": dest, "manifest": manifest_path,
+              "restored_manifest": restored_manifest_path, "files": []}
 
     for src in files:
         name = os.path.basename(src)
@@ -369,6 +449,11 @@ def backup(cache_dir, dest, manifest_path=None):
                 if os.path.basename(c.get("path", "")) == name:
                     entry["manifest_sha256"] = c["file_sha256"]
                     entry["matches_manifest"] = sha == c["file_sha256"]
+        if restored and name.endswith(".pt"):
+            for split, c in restored["caches"].items():
+                if os.path.basename(c.get("path", "")) == name:
+                    entry["restored_manifest_sha256"] = c["file_sha256"]
+                    entry["matches_restored_manifest"] = sha == c["file_sha256"]
         record["files"].append(entry)
 
     if manifest:
@@ -395,14 +480,17 @@ def main(argv=None):
     r.add_argument("--rebuild-dir", required=True)
     r.add_argument("--cache-dir", required=True)
     r.add_argument("--compare", required=True)
-    r.add_argument("--allow-content-equivalent", action="store_true")
+    r.add_argument("--accept", choices=sorted(ACCEPT), default="exact")
     r.add_argument("--new-manifest", default=None)
     r.add_argument("--canonical-manifest", default=None)
+    r.add_argument("--probe", default=None,
+                   help="validation compare record (needed for --accept text-match)")
 
     b = sub.add_parser("backup")
     b.add_argument("--cache-dir", required=True)
     b.add_argument("--dest", required=True)
     b.add_argument("--manifest", default=None)
+    b.add_argument("--restored-manifest", default=None)
     b.add_argument("--out", required=True)
 
     k = sub.add_parser("locks")
@@ -425,9 +513,8 @@ def main(argv=None):
 
     elif args.command == "restore":
         for path in restore(args.rebuild_dir, args.cache_dir, args.compare,
-                            allow_content_equivalent=args.allow_content_equivalent,
-                            new_manifest=args.new_manifest,
-                            canonical_manifest=args.canonical_manifest):
+                            accept=args.accept, new_manifest=args.new_manifest,
+                            canonical_manifest=args.canonical_manifest, probe=args.probe):
             print(f"[RESTORED] {path}")
         if args.new_manifest:
             print(f"new manifest: {args.new_manifest} (reference: {args.canonical_manifest})")
@@ -436,13 +523,16 @@ def main(argv=None):
         report_locks(args)
 
     else:
-        record = backup(args.cache_dir, args.dest, args.manifest)
+        record = backup(args.cache_dir, args.dest, args.manifest, args.restored_manifest)
         with open(args.out, "w") as f:
             json.dump(record, f, indent=1)
         for e in record["files"]:
             print(f"[BACKUP] {e['file']:<36s} {e['sha256'][:16]}"
                   + ("" if "matches_manifest" not in e else
-                     "  = manifest" if e["matches_manifest"] else "  != MANIFEST"))
+                     "  = manifest" if e["matches_manifest"] else "  != canonical manifest")
+                  + ("" if "matches_restored_manifest" not in e else
+                     "  = E15 manifest" if e["matches_restored_manifest"]
+                     else "  != E15 MANIFEST"))
         for name in record.get("missing_from_source", []):
             print(f"[BACKUP] {name:<36s} MISSING from the source; not backed up")
         print(f"record: {args.out}")

@@ -58,6 +58,17 @@ def header_path(cache_path):
     return cache_path + ".header.json"
 
 
+def hypotheses_sha256(samples):
+    """Hash of every question, option list and hypothesis, in order."""
+
+    payload = json.dumps(
+        [[s["question"], s["options"], s["hypotheses"]] for s in samples],
+        ensure_ascii=False,
+    )
+
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def batch_seed(gen_seed, raw_idx):
     """
     Seed for the generation batch whose first question has raw index
@@ -734,12 +745,7 @@ class QAIRDataset(Dataset):
     def hypotheses_sha256(self):
         """Hash of every question, option list and hypothesis, in order."""
 
-        payload = json.dumps(
-            [[s["question"], s["options"], s["hypotheses"]] for s in self.samples],
-            ensure_ascii=False,
-        )
-
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return hypotheses_sha256(self.samples)
 
     # ========================================================
     # SAVE / REPORT

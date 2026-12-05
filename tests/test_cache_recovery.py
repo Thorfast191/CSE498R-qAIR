@@ -23,7 +23,7 @@ from config import cache_filename
 from tests.test_cache_determinism import ARC
 from tests.test_checkpoint_provenance import REPO_ROOT, smoke_cache  # noqa: F401
 from tests.test_step7_runs import canonical  # noqa: F401  (fixture)
-from training.dataset import QAIRDataset, safe_load_cache
+from training.dataset import QAIRDataset, header_path, hypotheses_sha256, safe_load_cache
 from training.manifest import file_sha256
 
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
@@ -122,7 +122,7 @@ def other_torch(data):
 
 def other_text(data):
     data["samples"][0]["hypotheses"][0] = "a different hypothesis text"
-    data["hypotheses_sha256"] = "0" * 64
+    data["hypotheses_sha256"] = hypotheses_sha256(data["samples"])
 
 
 def test_exact_rebuild(smoke_cache, tmp_path):
@@ -238,7 +238,7 @@ def test_restore_only_exact_and_never_overwrites(smoke_cache, tmp_path):
 
     r = cache_recovery.compare_split(SPLIT, rebuild, manifest, arc_config=ARC)
     not_exact = write_compare(tmp_path, [dict(r, verdict="SAME_TEXT")])
-    with pytest.raises(cache_recovery.RecoveryError, match="not EXACT"):
+    with pytest.raises(cache_recovery.RecoveryError, match=r"refusing to restore \(exact\)"):
         cache_recovery.restore(rebuild, str(target), not_exact, arc_config=ARC)
     assert not os.listdir(target)
 
@@ -262,15 +262,15 @@ def test_content_equivalent_restore_needs_the_flag_and_writes_a_new_manifest(
     target.mkdir()
     new_manifest = str(tmp_path / "runs" / "cache_manifest_e15.json")
 
-    with pytest.raises(cache_recovery.RecoveryError, match="not EXACT"):
+    with pytest.raises(cache_recovery.RecoveryError, match=r"refusing to restore \(exact\)"):
         cache_recovery.restore(rebuild, str(target), record, arc_config=ARC)
     with pytest.raises(cache_recovery.RecoveryError, match="--new-manifest"):
         cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
-                               allow_content_equivalent=True)
+                               accept="content-equivalent")
     assert not os.listdir(target)
 
     copied = cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
-                                    allow_content_equivalent=True, new_manifest=new_manifest,
+                                    accept="content-equivalent", new_manifest=new_manifest,
                                     canonical_manifest=manifest_path)
 
     saved = json.loads(open(new_manifest).read())
@@ -284,7 +284,7 @@ def test_content_equivalent_restore_needs_the_flag_and_writes_a_new_manifest(
 
     with pytest.raises(cache_recovery.RecoveryError, match="never overwrites"):
         cache_recovery.restore(rebuild, str(target), record, arc_config=ARC,
-                               allow_content_equivalent=True, new_manifest=new_manifest,
+                               accept="content-equivalent", new_manifest=new_manifest,
                                canonical_manifest=manifest_path)
 
 
@@ -295,12 +295,198 @@ def test_content_equivalent_restore_refuses_same_text(smoke_cache, tmp_path):
     target = tmp_path / "canonical"
     target.mkdir()
 
-    with pytest.raises(cache_recovery.RecoveryError, match="SAME_TEXT|train"):
+    with pytest.raises(cache_recovery.RecoveryError, match="SAME_TEXT"):
         cache_recovery.restore(rebuild, str(target), write_compare(tmp_path, [r]),
-                               arc_config=ARC, allow_content_equivalent=True,
+                               arc_config=ARC, accept="content-equivalent",
                                new_manifest=str(tmp_path / "m.json"),
                                canonical_manifest=manifest_path)
     assert not os.listdir(target)
+
+
+def test_stored_text_hash_must_match_the_samples(smoke_cache, tmp_path):
+    _, manifest = manifest_for(smoke_cache, tmp_path)
+
+    def lie(data):
+        data["samples"][0]["hypotheses"][0] = "changed"     # stored hash left as it was
+
+    with pytest.raises(cache_recovery.RecoveryError, match="stores text hash"):
+        cache_recovery.compare_split(SPLIT, rebuilt(smoke_cache, tmp_path, lie), manifest,
+                                     arc_config=ARC)
+
+
+# ---------------------------------------------------------------------------
+# PD-18: train/test restored on the text hash, after a CONTENT_EQUIVALENT probe
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def e15(smoke_cache, tmp_path, monkeypatch):
+    """
+    The E15 situation on the fake cache: a canonical folder that holds
+    validation and the header of train but not train itself; a manifest of
+    both; a rebuild (other torch) of both; the validation probe record.
+    """
+
+    canonical_dir = tmp_path / "canonical"
+    canonical_dir.mkdir()
+    manifest = {"caches": {}}
+    for split in ("train", "validation"):
+        path = source(smoke_cache, split)
+        manifest["caches"][split] = {
+            "path": f"/content/drive/x/{os.path.basename(path)}",
+            "file_sha256": file_sha256(path),
+            "hypotheses_sha256": safe_load_cache(path)["hypotheses_sha256"]}
+    shutil.copy2(source(smoke_cache, "validation"), canonical_dir)
+    shutil.copy2(header_path(source(smoke_cache, "validation")), canonical_dir)
+    shutil.copy2(header_path(source(smoke_cache, "train")), canonical_dir)
+    manifest_path = tmp_path / "runs" / "cache_manifest.json"
+    manifest_path.parent.mkdir()
+    manifest_path.write_text(json.dumps(manifest))
+
+    rebuild = tmp_path / "rebuild"
+    rebuild.mkdir()
+    for split in ("train", "validation"):
+        data = safe_load_cache(source(smoke_cache, split))
+        other_torch(data)
+        dst = os.path.join(str(rebuild), cache_filename(split, ARC))
+        torch.save(data, dst)
+        with open(header_path(dst), "w") as f:
+            json.dump({"rebuilt": True, "torch": "2.14.1+cu130"}, f)
+
+    probe = cache_recovery.compare_split("validation", str(rebuild), manifest,
+                                         canonical_dir=str(canonical_dir), arc_config=ARC)
+    assert probe["verdict"] == "CONTENT_EQUIVALENT"
+    probe_path = tmp_path / "compare_validation.json"
+    probe_path.write_text(json.dumps({"results": [probe]}))
+
+    train = cache_recovery.compare_split("train", str(rebuild), manifest,
+                                         canonical_dir=str(canonical_dir), arc_config=ARC)
+    assert train["verdict"] == "SAME_TEXT"
+    compare_path = tmp_path / "compare_train_test.json"
+    compare_path.write_text(json.dumps({"results": [train]}))
+
+    monkeypatch.setattr(step7_runs, "CANONICAL_SHA256_PREFIX",
+                        {s: c["file_sha256"][:16] for s, c in manifest["caches"].items()})
+    return {"canonical": str(canonical_dir), "manifest": str(manifest_path),
+            "rebuild": str(rebuild), "probe": str(probe_path), "compare": str(compare_path),
+            "new_manifest": str(tmp_path / "runs" / "cache_manifest_e15_restored.json"),
+            "manifest_data": manifest}
+
+
+def text_match(e, **kw):
+    args = dict(arc_config=ARC, accept="text-match", new_manifest=e["new_manifest"],
+                canonical_manifest=e["manifest"], probe=e["probe"])
+    args.update(kw)
+    return cache_recovery.restore(e["rebuild"], e["canonical"], e["compare"], **args)
+
+
+def test_pd18_restore_copies_writes_the_manifest_and_verifies_on_content(e15):
+    e = e15
+    old_header = open(header_path(os.path.join(e["canonical"], cache_filename("train", ARC)))
+                      ).read()
+
+    with pytest.raises(cache_recovery.RecoveryError, match=r"refusing to restore \(exact\)"):
+        cache_recovery.restore(e["rebuild"], e["canonical"], e["compare"], arc_config=ARC)
+
+    (copied,) = text_match(e)
+
+    saved = json.loads(open(e["new_manifest"]).read())
+    assert saved["accept"] == "text-match" and saved["probe"] == e["probe"]
+    assert saved["reference_manifest_sha256"] == file_sha256(e["manifest"])
+    assert saved["caches"]["validation"]["verdict"] == "CANONICAL"
+    train = saved["caches"]["train"]
+    assert train["verdict"] == "SAME_TEXT" and train["file_sha256"] == file_sha256(copied)
+    assert train["hypotheses_sha256"] == e["manifest_data"]["caches"]["train"][
+        "hypotheses_sha256"]
+    assert json.loads(open(e["manifest"]).read()) == e["manifest_data"]   # reference untouched
+
+    # The header next to the restored file describes it; the old one is kept aside.
+    assert json.loads(open(header_path(copied)).read())["rebuilt"] is True
+    assert open(train["original_header_moved_to"]).read() == old_header
+
+    hashes = step7_runs.verify_cache(e["canonical"], e["manifest"],
+                                     splits=["train", "validation"],
+                                     restored_manifest=e["new_manifest"])
+    assert set(hashes) == {"train", "validation"}
+    with pytest.raises(step7_runs.Step7Error, match="hashes to"):
+        step7_runs.verify_cache(e["canonical"], e["manifest"], splits=["train"])
+
+
+def test_pd18_refuses_without_a_passing_probe(e15, tmp_path):
+    e = e15
+    with pytest.raises(cache_recovery.RecoveryError, match="probe"):
+        text_match(e, probe=None)
+    failed = write_compare(tmp_path, [dict(json.loads(open(e["probe"]).read())["results"][0],
+                                           verdict="SAME_TEXT")])
+    with pytest.raises(cache_recovery.RecoveryError, match="probe"):
+        text_match(e, probe=failed)
+    assert not os.path.exists(os.path.join(e["canonical"], cache_filename("train", ARC)))
+    assert not os.path.exists(e["new_manifest"])
+
+
+def test_pd18_one_text_mismatch_copies_nothing(e15, tmp_path):
+    e = e15
+    (train,) = json.loads(open(e["compare"]).read())["results"]
+    other = dict(train, split="test", verdict="DIFFERENT", hypotheses_sha256="0" * 64)
+    lying = dict(train, verdict="SAME_TEXT", hypotheses_sha256="1" * 64)
+
+    for results in ([train, other], [lying]):
+        with pytest.raises(cache_recovery.RecoveryError, match="nothing copied"):
+            cache_recovery.restore(e["rebuild"], e["canonical"],
+                                   write_compare(tmp_path, results), arc_config=ARC,
+                                   accept="text-match", new_manifest=e["new_manifest"],
+                                   canonical_manifest=e["manifest"], probe=e["probe"])
+        assert not os.path.exists(os.path.join(e["canonical"], cache_filename("train", ARC)))
+        assert not os.path.exists(e["new_manifest"])
+
+
+def test_restored_check_refuses_a_changed_file_or_another_reference(e15, tmp_path):
+    e = e15
+    (copied,) = text_match(e)
+
+    other_ref = tmp_path / "other_manifest.json"
+    other_ref.write_text(json.dumps(e["manifest_data"]) + " ")
+    with pytest.raises(step7_runs.Step7Error, match="does not reference"):
+        step7_runs.verify_cache(e["canonical"], str(other_ref), splits=["train"],
+                                restored_manifest=e["new_manifest"])
+
+    data = safe_load_cache(copied)
+    data["samples"][0]["hypotheses"][0] = "changed"
+    torch.save(data, copied)
+    saved = json.loads(open(e["new_manifest"]).read())
+    saved["caches"]["train"]["file_sha256"] = file_sha256(copied)     # even with the hash fixed
+    with open(e["new_manifest"], "w") as f:
+        json.dump(saved, f)
+    with pytest.raises(step7_runs.Step7Error, match="text hash"):
+        step7_runs.verify_cache(e["canonical"], e["manifest"], splits=["train"],
+                                restored_manifest=e["new_manifest"])
+
+
+def test_verify_cache_cli_records_the_restored_manifest(e15, tmp_path):
+    e = e15
+    text_match(e)
+    record = tmp_path / "check.json"
+
+    step7_runs.main(["verify-cache", "--cache-dir", e["canonical"], "--manifest", e["manifest"],
+                     "--splits", "train", "validation", "--restored-manifest",
+                     e["new_manifest"], "--record", str(record)])
+
+    saved = json.loads(record.read_text())
+    assert saved["restored_manifest"] == e["new_manifest"]
+    assert set(saved["verified"]) == {"train", "validation"}
+
+
+def test_backup_checks_against_the_restored_manifest(e15, tmp_path):
+    e = e15
+    text_match(e)
+
+    record = cache_recovery.backup(e["canonical"], str(tmp_path / "b"), e["manifest"],
+                                   e["new_manifest"])
+
+    by_name = {x["file"]: x for x in record["files"]}
+    train = by_name[cache_filename("train", ARC)]
+    assert train["matches_manifest"] is False and train["matches_restored_manifest"] is True
+    assert by_name[cache_filename("validation", ARC)]["matches_restored_manifest"] is True
+    assert record["missing_from_source"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +643,26 @@ def test_recovery_cell_is_the_validation_probe_only():
     assert '"--cache-dir", CACHE,\n     "--move-aside"' in cell
     assert "check=False" in cell                    # stops after the comparison, any verdict
     assert cell.rstrip().endswith('to Claude Code.")')
+
+
+def test_cell11b_rebuilds_train_and_test_and_restores_under_pd18():
+    cell = next(c for c in code_cells() if "TRAIN_TEST_REBUILD_APPROVED" in c)
+
+    assert 'BUILD_COMMIT = "44fc12a"' in cell
+    assert 'for split in ("train", "test")' in cell
+    assert '"--accept", "text-match"' in cell and '"--probe", PROBE' in cell
+    assert '"--new-manifest", E15_MANIFEST' in cell
+    assert '"--cache-dir", REBUILD, "--gen-seed"' in cell
+    assert cell.index('"restore"') < cell.index('"verify-cache"') < cell.index('"backup"')
+    assert '"--restored-manifest", E15_MANIFEST,\n     "--record"' in cell
+    assert "arc_easy_e15_restored" in cell
+    assert '"CONTENT_EQUIVALENT"' in cell                      # the probe is checked first
+
+
+def test_cell10_checks_restored_train_on_content():
+    cell = next(c for c in code_cells() if '"scripts/attack_audit.py", "sample"' in c)
+
+    assert '["--restored-manifest", E15_MANIFEST]' in cell and "+ RESTORED" in cell
 
 
 def test_backup_cell_exists():
