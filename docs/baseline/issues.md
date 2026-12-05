@@ -1494,8 +1494,8 @@ part of C2.
 - **Category:** E · **Severity:** High (blocks the train audit, any Tier 1
   build from the canonical train cache, and any Tier 0′ run) · **Status:**
   **open**; evaluation on validation unblocked (`055c77f`); stale locks
-  handled and the validation probe approved (`89975f8`); train/test not
-  rebuilt
+  handled (`89975f8`); validation probe `CONTENT_EQUIVALENT`; train/test
+  rebuild approved under PD-18
 - **What (user, 2026-12-05):** `cache/arc_easy/arc_easy_train.pt` and
   `arc_easy_test.pt` are gone from Drive; their `.header.json` files remain;
   `arc_easy_validation.pt` is intact. Not in the Drive trash. Tier 0 results
@@ -1590,6 +1590,17 @@ part of C2.
     with the manifest, giving `SAME_TEXT` at best, which `restore` refuses
     even with the flag. Whether a `CONTENT_EQUIVALENT` validation probe plus
     `SAME_TEXT` train/test is enough is the user's decision after the probe.
+- **Validation probe result (user, 2026-12-05, cell 11 at `89975f8`; log
+  `runs/20261205_182313_89975f8_step7s1/e15_validation_probe.log`):
+  `CONTENT_EQUIVALENT`.** (1) 570/570 identical texts and labels; (2) max abs
+  difference H, O, Q, llm_logprob = 0 (bit-identical); (3) margin-statistic
+  correctness identical on 570/570; text hash `e6dc51ac…` equals the
+  manifest's. The file hash differs only by build metadata (torch 2.14.1 vs
+  2.11.0). So the 44fc12a build reproduces the canonical content on Colab's
+  current torch, at least for validation.
+- **Train/test rebuild approved (user, 2026-12-06)** under PD-18 (recorded
+  before the rebuild): accept a split only if its text hash equals the
+  canonical manifest's; otherwise stop and copy nothing.
 
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**

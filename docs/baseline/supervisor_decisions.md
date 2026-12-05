@@ -48,6 +48,7 @@ becomes the code default, and the v46 baseline row stays in every table.
 | PD-15 | Tier 1 staging order | T1c (attack verification) first: T1c → T1a → T1b → T1d. A deviation from the pre-registered order under PD-3, justified by the train/validation gate finding (implied η ≈ 0.9) | D-4 (order) |
 | PD-16 | T1c steps 2–3: verifier and regeneration | Approved as in `t1c_verifier_proposal.md`, conditional on train-audit η̂ ≥ 0.05; threshold log p(Yes) − log p(No) > 0 by default, Youden's J only with ≥ 20 labels per class (else stop and label 100 more train attacks); verifier stop rule; `stance_failed` baseline reported, flag never fed to the model outside the masking arm; blinded second audit (100 verified + 50 unverified) | D-4 (T1c) |
 | PD-17 | U1 pre-registered rule details | F0 decides, A3 reported; an AUROC CI wholly below 0.5 counts as not met. Recorded before the input-ablation result (Step 7 cell 9) is read | — (new item U1) |
+| PD-18 | E15: accepting the rebuilt train/test cache | Each rebuilt split is accepted as a content-equivalent restoration only if its text hash (`hypotheses_sha256`) equals the canonical manifest's; otherwise stop, copy nothing into the canonical folder, report. Canonical manifest stays the reference; a new manifest is written alongside. Recorded before train/test are rebuilt | — (incident E15) |
 
 Every D-item in `improvement_plan.md` §2 now has a provisional decision.
 PD-7 to PD-12 were recorded 2026-10-19, after PD-1 to PD-6; PD-13 and the
@@ -291,6 +292,29 @@ PD-7 / PD-11 amendments later the same day.
   So U1 proceeds only if at least one entropy has an F0 AUROC CI wholly
   above 0.5. A3's numbers are reported and do not decide.
 - *How to revert:* only before the cell 9 output is read.
+
+### PD-18 — E15: rule for accepting the rebuilt train and test cache
+
+- *Status:* decided by the user 2026-12-06, **recorded (this commit) before
+  train and test are rebuilt** (Step 7 cell 11b).
+- *Evidence it rests on:* the validation probe (cell 11, `89975f8`) gave
+  `CONTENT_EQUIVALENT`: 570/570 identical texts and labels; max abs
+  difference 0 for H, O, Q and llm_logprob (bit-identical); margin
+  correctness identical on 570/570; text hash `e6dc51ac…` equals the
+  manifest's. The file hash differs only by the build metadata (torch
+  2.14.1 vs 2.11.0).
+- *Rule:* the canonical train and test files are gone, so only the text
+  hash can be compared. Each rebuilt split is accepted as a content-
+  equivalent restoration **only if** its `hypotheses_sha256` equals the
+  canonical manifest's. Otherwise stop, copy nothing into the canonical
+  folder (no split, not even one that matched), and report.
+- *On acceptance:* copy train and test into `cache/arc_easy/` (never over a
+  file); write a new manifest alongside the canonical one, which stays the
+  reference; re-check all three splits on content (validation: canonical
+  file hash; train/test: restored file hash and the canonical text hash);
+  back up all three splits; cell 10 (train audit) re-enabled.
+- *How to revert:* only before cell 11b runs; afterwards a change is
+  reported as post hoc.
 
 ## After the supervisor's review
 

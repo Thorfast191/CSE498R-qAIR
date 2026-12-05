@@ -633,3 +633,17 @@ fix commit cannot name itself.
   written alongside the canonical one. Train/test can only be text-hash
   checked (their canonical files are gone).
 - **Tests:** 427 passed, 2 skipped.
+
+## 2026-12-05 — E15 validation probe: CONTENT_EQUIVALENT (T4, Colab torch 2.14.1+cu130)
+
+- **Run (user):** Step 7 cell 11 at `89975f8`, rebuild of ARC-Easy
+  validation at `44fc12a`, gen seed 0; log
+  `runs/20261205_182313_89975f8_step7s1/e15_validation_probe.log`.
+- **Result:** `CONTENT_EQUIVALENT`. 570/570 identical texts and labels; max
+  abs difference H, O, Q, llm_logprob = 0 (bit-identical); margin-statistic
+  correctness identical on 570/570; text hash `e6dc51ac…` matches the
+  manifest. The file hash differs only by build metadata (torch 2.14.1 vs
+  2.11.0).
+- **Decision (user, 2026-12-06):** rebuild train and test, accepted under
+  PD-18 (text hash must equal the canonical manifest's, else stop, copy
+  nothing). PD-18 committed before the rebuild.
