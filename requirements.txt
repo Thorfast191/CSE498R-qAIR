@@ -3,6 +3,18 @@
 # A CPU-only build of 2.11.0 also passes the startup check (tests on a
 # laptop; training/environment.py matches_pin). The notebook installs this
 # file with torch held at Colab's build. Never force-reinstall torch.
+#
+# 2026-12-05: Colab now ships torch 2.14.1+cu130. The pin stays 2.11.0+cu130,
+# the build every Tier 0 number was produced with (issues.md E14):
+#   * evaluation / sampling only (Step 7 notebook cells 9 and 10) may run on
+#     Colab's torch with EVAL_ONLY_TORCH_OVERRIDE = True; they print
+#     [ENV CHANGE] and record the actual torch / CUDA / GPU in their output;
+#     the input ablation stops if a Tier 0 checkpoint does not reproduce its
+#     logged validation accuracy;
+#   * training still refuses a pin mismatch (training/environment.py
+#     check_pins) unless the user approves; any Tier 1 training on another
+#     torch is compared with a Tier 0' control run in that same environment,
+#     never with the 2.11.0 Tier 0 numbers.
 torch==2.11.0+cu130
 
 transformers==4.52.4

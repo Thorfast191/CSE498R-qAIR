@@ -6,6 +6,12 @@ E11 -- the software environment as a recorded, checked input of every run.
     start (override: --ignore-pin-mismatch, recorded and printed).
   * environment_record: versions that decide the computation (compared on
     resume) and everything else installed (recorded only).
+  * evaluation_environment: for evaluation-only and sampling scripts
+    (scripts/input_ablation_runs.py, scripts/attack_audit.py sample). They
+    never refuse on a pin mismatch; they print an [ENV CHANGE] line and
+    record the actual torch / CUDA / GPU and every mismatch in their output.
+    Training never takes this path (2026-12-05: Colab moved to torch
+    2.14.1+cu130; the pin stays the Tier 0 build).
 
 torch is pinned to the build Colab ships on a T4 (Step 6, 2026-10-28),
 local CUDA label included (e.g. 2.11.0+cu130). A CUDA build must match it
@@ -87,6 +93,20 @@ def matches_pin(name, pinned, installed):
     )
 
 
+def pin_mismatches(path=None):
+    """[{package, pinned, installed}] for every runtime package off its pin."""
+
+    pins = parse_pins(path)
+
+    return [
+        {"package": name, "pinned": pins[normalize(name)],
+         "installed": installed_version(name)}
+        for name in RUNTIME_PACKAGES
+        if normalize(name) in pins
+        and not matches_pin(name, pins[normalize(name)], installed_version(name))
+    ]
+
+
 def check_pins(override=False, path=None):
     """
     Raises EnvironmentMismatchError when a pinned runtime package is missing
@@ -96,13 +116,7 @@ def check_pins(override=False, path=None):
 
     pins = parse_pins(path)
 
-    mismatches = [
-        {"package": name, "pinned": pins[normalize(name)],
-         "installed": installed_version(name)}
-        for name in RUNTIME_PACKAGES
-        if normalize(name) in pins
-        and not matches_pin(name, pins[normalize(name)], installed_version(name))
-    ]
+    mismatches = pin_mismatches(path)
 
     torch_pin = pins.get("torch")
     if torch_pin and installed_version("torch") != torch_pin and not mismatches:
@@ -169,6 +183,33 @@ def environment_record():
     }
 
     return compared, recorded
+
+
+def evaluation_environment(path=None):
+    """
+    The environment record of an evaluation-only or sampling run. Never
+    raises on a pin mismatch: prints [ENV CHANGE] and records it.
+    """
+
+    compared, recorded = environment_record()
+    mismatches = pin_mismatches(path)
+
+    record = {
+        **compared,
+        **recorded,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "pin_mismatches": mismatches,
+        "env_change": bool(mismatches),
+    }
+
+    if mismatches:
+        print("[ENV CHANGE] evaluation/sampling only, on an environment that differs "
+              "from requirements.txt (recorded in this run's output): "
+              + "; ".join(f"{m['package']} pinned {m['pinned']}, installed {m['installed']}"
+                          for m in mismatches)
+              + f" | torch.version.cuda {record['cuda']} | gpu {record['gpu']}")
+
+    return record
 
 
 def write_package_list(path):

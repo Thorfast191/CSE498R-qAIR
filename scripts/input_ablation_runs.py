@@ -17,6 +17,13 @@ entropy of correct vs wrong items, AUROC for predicting an error with its
 item-bootstrap 95% CI, and the risk-coverage curve with AURC
 (evaluation/uncertainty.py). Diagnostic only: nothing is trained or
 selected, and the test split is refused in code.
+
+Environment (2026-12-05): runs on whatever torch is installed. A pin
+mismatch prints [ENV CHANGE] and is recorded in the report
+(training/environment.evaluation_environment). The check that the Tier 0
+checkpoints still reproduce under it: each seed's intact accuracy must
+equal the checkpoint's logged best validation accuracy. Any MISMATCH stops
+the run with a non-zero exit, after the report is written.
 """
 
 import argparse
@@ -35,6 +42,7 @@ from evaluation.input_ablation import (  # noqa: E402
 from evaluation.stats import paired_bootstrap  # noqa: E402
 from evaluation.uncertainty import ci_excludes_chance, error_prediction  # noqa: E402
 from training.checkpoint import load_checkpoint_file, run_key  # noqa: E402
+from training.environment import evaluation_environment  # noqa: E402
 from training.seed import set_seed  # noqa: E402
 
 ARC_CONFIG = "ARC-Easy"
@@ -94,6 +102,21 @@ def summarize_arm(runs, seeds):
     return {"corruptions": corruptions, "uncertainty": uncertainty}
 
 
+def reproduces(intact_acc, logged):
+    """The intact pass gives the checkpoint's logged best validation accuracy."""
+
+    return logged is not None and abs(intact_acc - logged) < 1e-9
+
+
+def mismatched_checkpoints(report):
+    """['arm seed s: intact x, logged y'] for every checkpoint that does not reproduce."""
+
+    return [f"{arm} seed {s}: intact {c['intact_acc']:.4f}, logged {c['logged_best_acc']}"
+            for arm, summary in report["arms"].items()
+            for s, c in summary["checkpoints"].items()
+            if not reproduces(c["intact_acc"], c["logged_best_acc"])]
+
+
 def format_arm(arm, summary, runs, seeds):
 
     lines = [f"\n=== {arm}  (validation, seeds {list(seeds)}, n = {runs[seeds[0]]['n']}) ==="]
@@ -101,7 +124,7 @@ def format_arm(arm, summary, runs, seeds):
     for s in seeds:
         r = runs[s]
         logged = r["logged_best_acc"]
-        match = ("matches" if logged is not None and abs(r["intact_acc"] - logged) < 1e-9
+        match = ("matches" if reproduces(r["intact_acc"], logged)
                  else f"MISMATCH (logged {logged})")
         lines.append(f"  seed {s}: intact {r['intact_acc']:.4f}, {match} the checkpoint's "
                      f"best validation accuracy")
@@ -149,8 +172,11 @@ def run_all(ckpt_dir, cache_dir, device, arms=ARMS, seeds=SEEDS, split=SPLIT):
     if missing:
         raise FileNotFoundError(f"missing checkpoints: {missing}")
 
-    report = {"split": split, "arms": {}, "per_item": {}}
-    text = []
+    env = evaluation_environment()
+    report = {"split": split, "environment": env, "arms": {}, "per_item": {}}
+    text = [f"environment: torch {env['torch']}, cuda {env['cuda']}, gpu {env['gpu']}, "
+            + ("ENV CHANGE vs requirements.txt: " + str(env["pin_mismatches"])
+               if env["env_change"] else "pins ok")]
 
     for arm in arms:
 
@@ -190,6 +216,13 @@ def main(argv=None):
 
     print(text)
     print(f"\nreport written to {args.out}")
+
+    failed = mismatched_checkpoints(report)
+    if failed:
+        raise SystemExit(
+            "STOP: Tier 0 checkpoints do not reproduce their logged validation "
+            "accuracy in this environment:\n  " + "\n  ".join(failed)
+            + "\nDo not use these numbers; paste this output to Claude Code.")
 
 
 if __name__ == "__main__":

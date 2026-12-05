@@ -182,6 +182,7 @@ def test_sample_on_cache_writes_csv_and_meta_and_never_overwrites(tmp_path, smok
     assert saved == json.loads(json.dumps(meta))
     assert saved["seed"] == 123 and saved["split"] == "train" and saved["n"] == 20
     assert len(saved["cache_sha256"]) == 64
+    assert {"torch", "cuda", "gpu", "pin_mismatches", "env_change"} <= set(saved["environment"])
     assert set(saved["key"]) == {r["audit_id"] for r in rows}
     assert all(set(v) == {"item", "hypothesis", "option_index", "is_fallback"}
                for v in saved["key"].values())

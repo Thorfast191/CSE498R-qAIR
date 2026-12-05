@@ -174,6 +174,7 @@ def sample(cache_dir, split, seed, out, n=N_DEFAULT, arc_config="ARC-Easy"):
 
     from config import cache_filename
     from training.dataset import safe_load_cache
+    from training.environment import evaluation_environment
     from training.manifest import file_sha256
 
     cache_path = os.path.join(cache_dir, cache_filename(split, arc_config))
@@ -191,6 +192,7 @@ def sample(cache_dir, split, seed, out, n=N_DEFAULT, arc_config="ARC-Easy"):
         "hypotheses_sha256": data.get("hypotheses_sha256"),
         "population_attacks": population, "population_items": len(data["samples"]),
         "n_fallback_in_sample": sum(v["is_fallback"] for v in key.values()),
+        "environment": evaluation_environment(),
         "procedure": "random.Random(seed).sample(all attack slots in cache order, n), "
                      "then .shuffle() with the same RNG; ids in shuffled order",
         "key": key,
