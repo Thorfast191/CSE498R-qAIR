@@ -4,7 +4,7 @@ Builder: Claude Code · Reviewer: Claude on claude.ai (reads GitHub) · Runs
 and decisions: the user. Updated at the end of every session (CLAUDE.md).
 
 **Last updated:** 2026-12-05 · Tier 1 started (T1c first) ·
-**PINNED_COMMIT = `055c77f`** · **incident E15 open** (train/test cache missing)
+**PINNED_COMMIT = `89975f8`** · **incident E15 open** (train/test cache missing)
 
 ## Done this session (all 2026-12-05)
 | Item | Commit |
@@ -14,14 +14,17 @@ and decisions: the user. Updated at the end of every session (CLAUDE.md).
 | E14: eval-only torch override (Colab 2.14.1), training blocked | `75c21cd` |
 | **E15:** validation-only cache check for cell 9; cell 10 blocked on train; recovery cell 11 (gated) and backup cell 12; `cache_recovery.py` | `055c77f` |
 | E15 incident record, recovery plan, backup rule (CLAUDE.md) | `62bbf01` |
+| **E15 update:** stale locks moved aside (`locks`); cell 11 = validation probe only, decided on content; option (c) `CONTENT_EQUIVALENT` restore with a new manifest | `89975f8` |
 
-Tests: 414 passed, 2 skipped. No model or forward-pass change.
+Tests: 427 passed, 2 skipped. No model or forward-pass change.
 
 ## Incident E15 (issues.md)
 `arc_easy_train.pt` and `arc_easy_test.pt` are missing on Drive (headers
 remain, validation intact, not in trash). Tier 0 results are unaffected.
-Root cause unknown; no repo code deletes cache files. Please check Drive's
-Activity panel for `cache/arc_easy/`.
+Root cause unknown; no repo code deletes cache files. Drive recovery
+restored three stale Oct-28 `.lock` files (not the `.pt` files); they never
+affect a reader, and cells 9 and 11 move them to `_stale_locks/` (never
+deleted; a live lock stops).
 
 ## Rules in force
 - **E14:** torch pin 2.11.0+cu130; eval and sampling only on Colab's 2.14.1
@@ -32,23 +35,27 @@ Activity panel for `cache/arc_easy/`.
   second location and record the sha256s (cell 12).
 
 ## Decisions needed
-1. **Run the E15 recovery (cell 11)?** About 1–1.5 h on a T4 [DERIVED]; about
-   10 min if the validation control fails first. **Expected result under
-   torch 2.14.1: not EXACT**, because the cache file stores the torch version
-   it was built with. It would then stop, and you decide between (a) the
-   rebuild becomes a new canonical cache, with a Tier 0′ control, or (b) a
-   rebuild under torch 2.11.0+cu130 in a separate environment on Colab.
-   Recommendation: approve. The validation control alone settles which case
-   applies, for about 10 min.
+1. **After the validation probe (cell 11):** if `CONTENT_EQUIVALENT`,
+   whether to rebuild train and test (≈ 1 h T4 [DERIVED]) and restore them
+   under option (c). Note: for train/test only the text hash can be checked
+   against the manifest (their canonical files are gone), so `restore`
+   refuses them as `SAME_TEXT` until you decide that a content-equivalent
+   validation probe plus matching train/test text hashes is enough.
+   Recommendation: accept that, if the probe shows 570/570 texts, tensors
+   ≤ 1e-5 and identical margin correctness.
 
 ## Next step
-Cell 9, cell 12 (backup of what survives), and your decision on cell 11.
-Cell 10 and the audit wait for train.
+Cell 9, cell 12 (backup of what survives), cell 11 (validation probe). Cell
+10 and the audit wait for train.
 
 ## Colab (Step 7 notebook, T4; any `SESSION_NUMBER`)
-1. Cell 0: `PINNED_COMMIT = "055c77f"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
-2. Cell 9: input ablation (validation only; ≈ 15 min [ASSUMPTION]). If it stops
-   with "do not reproduce", paste it. Otherwise paste the table.
+1. Cell 0: `PINNED_COMMIT = "89975f8"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
+2. Cell 9: moves the stale locks aside (prints `[LOCK STALE] … -> moved to`),
+   then the input ablation (validation only; ≈ 15 min [ASSUMPTION]). If it
+   stops with "do not reproduce" or "live build lock", paste it. Otherwise
+   paste the table.
 3. Cell 12: back up the surviving cache files. Paste the output.
-4. Cell 10: do not run (it stops until train is restored).
-5. Cell 11: only after you approve, set `CACHE_RECOVERY_APPROVED = True`.
+4. Cell 11: validation probe (≈ 6–10 min). It stops after the comparison
+   whatever the verdict. Paste the output: verdict, (1) texts n/570,
+   (2) max abs diffs, (3) margin correctness.
+5. Cell 10: do not run (it stops until train is restored).
