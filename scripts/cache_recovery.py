@@ -8,6 +8,7 @@ E15 -- recovering and backing up the canonical Tier 0 cache.
          --canonical-manifest M]
     python scripts/cache_recovery.py backup --cache-dir C --dest D [--manifest M] --out record.json
     python scripts/cache_recovery.py locks --cache-dir C [--move-aside] [--out record.json]
+    python scripts/cache_recovery.py scan-log --log build.log
 
 `compare` checks a rebuilt split against the canonical cache-build manifest
 (commit 44fc12a, session 20261028_135552_44fc12a):
@@ -57,12 +58,17 @@ nothing is moved. Readers of a complete cache never look at locks
 cannot block or alter an evaluation; it is moved aside so that a later build
 or restore in that folder starts from a clean state and the incident stays
 on record.
+
+`scan-log` lists, in a cache-build log, the lines of the build's exception
+fallbacks (FALLBACK_MARKERS) and any CUDA out-of-memory warnings, and exits
+1 if a fallback ran.
 """
 
 import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -248,10 +254,32 @@ def format_compare(results):
         lines.append("CONTENT-EQUIVALENT (option c): texts identical, tensors within "
                      f"{CONTENT_TOLERANCE:g}, margin statistic identical. Not an exact "
                      "restore; paste this to Claude Code.")
+    elif "DIFFERENT" not in verdicts:
+        lines.append("TEXT HASH MATCHES THE MANIFEST (SAME_TEXT), not exact. This step does "
+                     "not decide: such a split is accepted only by `restore --accept "
+                     "text-match` under PD-18, after an EXACT or CONTENT_EQUIVALENT "
+                     "validation probe; the restore step prints the decision.")
     else:
-        lines.append("STOP: neither exact nor content-equivalent. Do not copy or use the "
-                     "rebuilt files; paste this to Claude Code.")
+        lines.append("STOP: the text differs from the manifest (DIFFERENT). Not acceptable "
+                     "under any rule; do not copy or use the rebuilt files; paste this to "
+                     "Claude Code.")
     return "\n".join(lines)
+
+
+DECISION = {
+    "exact": "restored exactly",
+    "content-equivalent": "accepted as content-equivalent (option c)",
+    "text-match": "accepted under PD-18 (text hash equals the canonical manifest's; "
+                  "validation probe EXACT or CONTENT_EQUIVALENT)",
+}
+
+
+def format_decision(results, accept):
+    """One line per restored split: what was accepted, and why."""
+
+    return "\n".join(f"[DECISION] {r['split']:<10s} {r['verdict']}: "
+                     + ("restored exactly" if r["verdict"] == "EXACT" else DECISION[accept])
+                     for r in results)
 
 
 def probe_passed(probe_path):
@@ -378,6 +406,28 @@ def restore(rebuild_dir, cache_dir, compare_path, arc_config=ARC_CONFIG, accept=
     return copied
 
 
+# Every exception path of the cache build at 44fc12a prints one of these
+# (training/dataset.py: batch generation -> fallback hypotheses; option
+# scoring -> per-question retry, then zeros + score_failed; any other error
+# -> the question is skipped).
+FALLBACK_MARKERS = ("[BATCH GENERATE FAILED]", "[OPTION SCORING FAILED]", "[SKIP]")
+OOM_PATTERN = re.compile(r"out of memory|OutOfMemory|CUDACachingAllocator", re.IGNORECASE)
+
+
+def scan_build_log(path):
+    """Fallback markers and CUDA memory warnings in a cache-build log."""
+
+    found = {"log": path, "fallbacks": [], "memory_warnings": []}
+    with open(path, errors="replace") as f:
+        for number, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if any(line.lstrip().startswith(m) for m in FALLBACK_MARKERS):
+                found["fallbacks"].append([number, line[:200]])
+            elif OOM_PATTERN.search(line):
+                found["memory_warnings"].append([number, line[:200]])
+    return found
+
+
 def find_locks(cache_dir, now=None):
     """Every build lock in cache_dir with its heartbeat age and status."""
 
@@ -498,6 +548,9 @@ def main(argv=None):
     k.add_argument("--move-aside", action="store_true")
     k.add_argument("--out", default=None)
 
+    g = sub.add_parser("scan-log")
+    g.add_argument("--log", required=True)
+
     args = p.parse_args(argv)
 
     if args.command == "compare":
@@ -512,15 +565,32 @@ def main(argv=None):
             raise SystemExit(1)
 
     elif args.command == "restore":
-        for path in restore(args.rebuild_dir, args.cache_dir, args.compare,
-                            accept=args.accept, new_manifest=args.new_manifest,
-                            canonical_manifest=args.canonical_manifest, probe=args.probe):
+        copied = restore(args.rebuild_dir, args.cache_dir, args.compare,
+                         accept=args.accept, new_manifest=args.new_manifest,
+                         canonical_manifest=args.canonical_manifest, probe=args.probe)
+        with open(args.compare) as f:
+            print(format_decision(json.load(f)["results"], args.accept))
+        for path in copied:
             print(f"[RESTORED] {path}")
         if args.new_manifest:
             print(f"new manifest: {args.new_manifest} (reference: {args.canonical_manifest})")
 
     elif args.command == "locks":
         report_locks(args)
+
+    elif args.command == "scan-log":
+        found = scan_build_log(args.log)
+        for number, line in found["memory_warnings"]:
+            print(f"[MEMORY WARNING] line {number}: {line}")
+        for number, line in found["fallbacks"]:
+            print(f"[FALLBACK] line {number}: {line}")
+        print(f"{args.log}: {len(found['memory_warnings'])} CUDA memory warning(s), "
+              f"{len(found['fallbacks'])} fallback marker(s)")
+        if found["fallbacks"]:
+            raise SystemExit("STOP: a generation/scoring fallback or a skipped question ran "
+                             "during the build; paste this to Claude Code.")
+        print("No fallback path ran: every batch was generated and scored by the normal "
+              "path.")
 
     else:
         record = backup(args.cache_dir, args.dest, args.manifest, args.restored_manifest)

@@ -489,6 +489,76 @@ def test_backup_checks_against_the_restored_manifest(e15, tmp_path):
     assert record["missing_from_source"] == []
 
 
+def test_compare_message_does_not_contradict_a_pd18_restore(e15, capsys):
+    e = e15
+    (train,) = json.loads(open(e["compare"]).read())["results"]
+
+    text = cache_recovery.format_compare([train])
+    assert "STOP" not in text and "Do not copy" not in text
+    assert "does not decide" in text and "PD-18" in text
+
+    different = cache_recovery.format_compare([dict(train, verdict="DIFFERENT")])
+    assert different.splitlines()[-1].startswith("STOP: the text differs")
+
+    capsys.readouterr()
+    cache_recovery.main(["restore", "--rebuild-dir", e["rebuild"], "--cache-dir", e["canonical"],
+                         "--compare", e["compare"], "--accept", "text-match",
+                         "--probe", e["probe"], "--new-manifest", e["new_manifest"],
+                         "--canonical-manifest", e["manifest"]])
+    out = capsys.readouterr().out
+    assert "[DECISION] train      SAME_TEXT: accepted under PD-18" in out
+    assert out.index("[DECISION]") < out.index("[RESTORED]")
+
+
+def write_log(tmp_path, lines):
+    path = tmp_path / "e15_train_test_restore.log"
+    path.write_text("\n".join(lines) + "\n")
+    return str(path)
+
+
+def test_scan_log_lists_memory_warnings_and_passes_without_a_fallback(tmp_path, capsys):
+    log = write_log(tmp_path, [
+        "Building train cache:  40%|####      | 900/2251",
+        "[W1205 19:30:01 CUDACachingAllocator.cpp:1234] Warning: out of memory, 2.4 GiB",
+        "[CACHE SAVED] /content/x/arc_easy_train.pt (complete=True)",
+        "[W1205 19:41:12 CUDACachingAllocator.cpp:1234] Warning: out of memory, 1.4 GiB",
+    ])
+
+    cache_recovery.main(["scan-log", "--log", log])
+
+    out = capsys.readouterr().out
+    assert out.count("[MEMORY WARNING]") == 2 and "0 fallback marker(s)" in out
+    assert "No fallback path ran" in out
+
+
+@pytest.mark.parametrize("marker", [
+    "[BATCH GENERATE FAILED] CUDA out of memory. Tried to allocate 2.4 GiB -- falling back "
+    "per-item",
+    "[OPTION SCORING FAILED] CUDA out of memory -- retrying per question",
+    "[SKIP] CUDA out of memory",
+])
+def test_scan_log_stops_on_any_fallback(tmp_path, marker):
+    log = write_log(tmp_path, ["Building test cache:  10%", marker])
+
+    found = cache_recovery.scan_build_log(log)
+    assert len(found["fallbacks"]) == 1 and not found["memory_warnings"]
+    with pytest.raises(SystemExit, match="fallback"):
+        cache_recovery.main(["scan-log", "--log", log])
+
+
+def test_fallback_markers_are_the_ones_the_build_prints():
+    """The markers must match what the canonical build code (44fc12a) prints."""
+
+    import subprocess
+    try:
+        code = subprocess.run(["git", "-C", REPO_ROOT, "show", "44fc12a:training/dataset.py"],
+                              capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("44fc12a not available in this checkout")
+    for marker in cache_recovery.FALLBACK_MARKERS:
+        assert f'print(f"{marker} ' in code
+
+
 # ---------------------------------------------------------------------------
 # stale build locks (E15 update: Drive recovery restored three Oct-28 locks)
 # ---------------------------------------------------------------------------
@@ -663,6 +733,7 @@ def test_cell10_checks_restored_train_on_content():
     cell = next(c for c in code_cells() if '"scripts/attack_audit.py", "sample"' in c)
 
     assert '["--restored-manifest", E15_MANIFEST]' in cell and "+ RESTORED" in cell
+    assert cell.index('"scan-log"') < cell.index('"verify-cache"') < cell.index('"sample"')
 
 
 def test_backup_cell_exists():
