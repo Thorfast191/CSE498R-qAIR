@@ -647,3 +647,13 @@ fix commit cannot name itself.
 - **Decision (user, 2026-12-06):** rebuild train and test, accepted under
   PD-18 (text hash must equal the canonical manifest's, else stop, copy
   nothing). PD-18 committed before the rebuild.
+
+## 2026-12-06 — E15: train/test restore under PD-18 prepared (CPU; no run)
+
+- **`b1c1349`:** cell 11b rebuilds train and test at `44fc12a`, restores
+  them only if each text hash equals the canonical manifest's (else nothing
+  is copied), writes `cache_manifest_e15_restored.json` next to the
+  canonical manifest, checks all three splits on content, and backs up to
+  `arc_easy_e15_restored/`. Cell 10 re-enabled with the content check.
+  Training/baselines still require the original file hashes.
+- **Tests:** 436 passed, 2 skipped.

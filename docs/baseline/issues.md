@@ -1601,6 +1601,22 @@ part of C2.
 - **Train/test rebuild approved (user, 2026-12-06)** under PD-18 (recorded
   before the rebuild): accept a split only if its text hash equals the
   canonical manifest's; otherwise stop and copy nothing.
+- **Implementation (`b1c1349`), Step 7 cell 11b:** rebuild train, then test,
+  at `44fc12a`; `compare`; `restore --accept text-match --probe
+  compare_validation.json` (every split checked before anything is copied;
+  one mismatch copies nothing); new manifest
+  `runs/20261028_135552_44fc12a/cache_manifest_e15_restored.json` next to the
+  canonical one (reference by path and sha256; validation listed as
+  `CANONICAL`); the restored splits' old headers moved to
+  `cache/arc_easy/_e15_original_headers/`, the rebuilt headers copied in;
+  `verify-cache --restored-manifest` on all three splits (validation by file
+  hash, train/test by restored file hash and the text hash recomputed from
+  the file); backup to `qAIR_CSE498R_backup/cache/arc_easy_e15_restored/`.
+  Cell 10 (train audit) checks train with `--restored-manifest`.
+  - **Still canonical-only:** `step7_runs.py train` and `baselines` check the
+    original file hashes, so they refuse the restored train/test. Any
+    training on them is a Tier 0′ question (E14) and needs a decision.
+  - **Tests:** `tests/test_cache_recovery.py` (37).
 
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**
