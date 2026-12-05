@@ -614,3 +614,22 @@ fix commit cannot name itself.
   exact under torch 2.14.1 (the file stores its build's torch version).
 - **Backup rule** added (CLAUDE.md, E15).
 - **Tests:** 414 passed, 2 skipped.
+
+## 2026-12-05 — E15 update: stale locks; validation probe approved, decided on content (CPU; no run)
+
+- **Reported (user):** Drive recovery restored three Oct-28 build locks
+  (`arc_easy_{train,validation,test}.pt.lock`) into `cache/arc_easy/`; the
+  train and test `.pt` files were not recovered.
+- **`89975f8`:** `cache_recovery.py locks --move-aside` moves stale locks
+  (heartbeat > 15 min) to `cache/arc_easy/_stale_locks/`, never deletes; a
+  live lock stops. Tested that no lock blocks or alters a reader,
+  `verify-cache` or the backup. Cells 9 and 11 run it first.
+- **Cell 11 = validation probe only** (approved): rebuild validation at
+  `44fc12a`, compare on content with the surviving canonical file
+  ((1) identical texts / 570, (2) max abs diff of H, O, Q, llm_logprob,
+  (3) per-item margin-statistic correctness), then stop whatever the result.
+  Option (c) `CONTENT_EQUIVALENT` (texts identical, tensors ≤ 1e-5, margin
+  identical) → restore only with `--allow-content-equivalent`, new manifest
+  written alongside the canonical one. Train/test can only be text-hash
+  checked (their canonical files are gone).
+- **Tests:** 427 passed, 2 skipped.

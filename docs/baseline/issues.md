@@ -1493,8 +1493,9 @@ part of C2.
 ### E15 — Incident: canonical train and test cache files missing on Drive
 - **Category:** E · **Severity:** High (blocks the train audit, any Tier 1
   build from the canonical train cache, and any Tier 0′ run) · **Status:**
-  **open**; evaluation on validation unblocked (`055c77f`); recovery prepared,
-  not run
+  **open**; evaluation on validation unblocked (`055c77f`); stale locks
+  handled and the validation probe approved (`89975f8`); train/test not
+  rebuilt
 - **What (user, 2026-12-05):** `cache/arc_easy/arc_easy_train.pt` and
   `arc_easy_test.pt` are gone from Drive; their `.header.json` files remain;
   `arc_easy_validation.pt` is intact. Not in the Drive trash. Tier 0 results
@@ -1545,7 +1546,50 @@ part of C2.
   copy the cache to a second location and record every sha256
   (`cache_recovery.py backup`, Step 7 cell 12; `CLAUDE.md`). Run it now for
   what survives (validation and the headers).
-- **Tests:** `tests/test_cache_recovery.py` (15).
+- **Tests:** `tests/test_cache_recovery.py` (28).
+- **Update 2026-12-05 (user): stale locks.** Google Drive recovery restored
+  three lock files into `cache/arc_easy/`
+  (`arc_easy_{train,validation,test}.pt.lock`, dated Oct 28; the build
+  itself removed them on Oct 28 through `_release_lock`, which on the Drive
+  mount sends a file to the trash). The train and test `.pt` files were
+  **not** recovered. [HYPOTHESIS] Since a removal through the mount goes to
+  the trash, the `.pt` files were removed another way, or their trash entry
+  expired (Drive purges trash after 30 days); unverified.
+  - **Effect [VERIFIED: training/dataset.py:283-286, tests]:** none on any
+    reader. A lock is checked only before a build starts; loading a complete
+    cache, `verify-cache` and `backup` never look at it (tests with stale and
+    live locks present). A build in that folder would take over a lock
+    older than 15 min (`LOCK_STALE_SECONDS`) anyway.
+  - **Handling (`89975f8`):** `cache_recovery.py locks --move-aside` lists
+    every `*.lock` with its pid, heartbeat and age; a lock whose heartbeat is
+    older than 15 min has no live build and is moved, never deleted, to
+    `cache/arc_easy/_stale_locks/` (a name clash gets a suffix, never an
+    overwrite); a live lock stops and nothing moves. Unreadable locks are
+    dated by their mtime. Cells 9 and 11 run it first and save the record.
+- **Update 2026-12-05 (user): cell 11 approved for the validation probe
+  only.** It rebuilds validation at `44fc12a` into `cache_rebuild_e15/`,
+  compares it with the surviving canonical validation file, and **stops
+  whatever the result**; train and test are not in the cell and wait for the
+  user's go-ahead. Decision on **content**, not the file hash
+  (`compare`, `89975f8`):
+  1. items with identical question, options and hypothesis texts, out of
+     570 (and identical `hyp_option`, `polarity`, `is_fallback`, `y`);
+  2. max abs difference per tensor: `H`, `O`, `Q`, `llm_logprob`;
+  3. per item, whether the support − attack margin statistic
+     (`evaluation/baselines.evidence_vote`) is correct; identical on all
+     items or not, with both counts.
+  - **Option (c), content-equivalent restoration:** all texts identical,
+    every tensor ≤ 1e-5, margin correctness identical → verdict
+    `CONTENT_EQUIVALENT`. `restore --allow-content-equivalent` then copies the
+    rebuilt files, keeps the canonical manifest as the reference, and writes
+    a new manifest alongside it (rebuilt hashes, verdicts, segments, and the
+    reference manifest's path and sha256).
+  - **Limit:** criteria 2 and 3 need the canonical file of the same split,
+    so they can be checked on validation only. For train and test only the
+    text hash (`hypotheses_sha256`, criterion 1 as one hash) can be compared
+    with the manifest, giving `SAME_TEXT` at best, which `restore` refuses
+    even with the flag. Whether a `CONTENT_EQUIVALENT` validation probe plus
+    `SAME_TEXT` train/test is enough is the user's decision after the probe.
 
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**
