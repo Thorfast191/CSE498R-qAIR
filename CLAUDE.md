@@ -104,6 +104,9 @@ drift, per-module gradient norms.
 - Track issues in docs/baseline/issues.md; log every run in docs/research_log.md.
 - Always commit before starting a training run; the code fingerprint ignores
   untracked .py files (checkpoint provenance, A3).
+- Backup rule (2026-12-05, E15): after any canonical cache build or restore,
+  copy the cache to a second location and record every file's sha256
+  (`scripts/cache_recovery.py backup`; Step 7 notebook cell 12).
 
 ## Working arrangement (from 2026-10-28)
 Claude Code builds; a reviewer (Claude on claude.ai) reads this repo from

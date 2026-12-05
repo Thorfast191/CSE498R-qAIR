@@ -599,3 +599,18 @@ fix commit cannot name itself.
   accuracy. Any Tier 1 training on a new torch needs a Tier 0′ control in
   the same environment.
 - **Tests:** 399 passed, 2 skipped.
+
+## 2026-12-05 — Incident E15: canonical train/test cache files missing on Drive (CPU; no run)
+
+- **Reported (user):** `arc_easy_train.pt` and `arc_easy_test.pt` missing from
+  `cache/arc_easy/` (headers remain; validation intact; not in trash). Tier 0
+  results and checkpoints unaffected. Root cause unknown; no repo code
+  removes cache files.
+- **`055c77f`:** cell 9 verifies only the validation hash and records train
+  and test as not verified (missing); cell 10 (train audit) blocked until
+  train is restored, never switched to validation; recovery cell 11 (rebuild
+  at `44fc12a`, validation control first, `EXACT` only, gated) and backup
+  cell 12 prepared, not run. Recovery ≈ 1–1.5 h T4 [DERIVED]; expected not
+  exact under torch 2.14.1 (the file stores its build's torch version).
+- **Backup rule** added (CLAUDE.md, E15).
+- **Tests:** 414 passed, 2 skipped.

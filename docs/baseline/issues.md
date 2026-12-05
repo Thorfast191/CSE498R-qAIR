@@ -1490,5 +1490,62 @@ part of C2.
   2.11.0 Tier 0 numbers (`baseline_results.md`).
 - **Tests:** `tests/test_env_change_eval_only.py` (7).
 
+### E15 — Incident: canonical train and test cache files missing on Drive
+- **Category:** E · **Severity:** High (blocks the train audit, any Tier 1
+  build from the canonical train cache, and any Tier 0′ run) · **Status:**
+  **open**; evaluation on validation unblocked (`055c77f`); recovery prepared,
+  not run
+- **What (user, 2026-12-05):** `cache/arc_easy/arc_easy_train.pt` and
+  `arc_easy_test.pt` are gone from Drive; their `.header.json` files remain;
+  `arc_easy_validation.pt` is intact. Not in the Drive trash. Tier 0 results
+  and checkpoints are unaffected (they live in `step7_2966775/`). The files
+  were present on 2026-10-29: every Step 7 session verified all three hashes
+  before training (`step7_runs.py verify-cache`).
+- **Root cause: unknown.** No repo code deletes or moves cache files: the
+  only removal is the build's own `.lock` file (`training/dataset.py:903`)
+  [VERIFIED: grep for os.remove / os.unlink / shutil.move / rmtree /
+  os.replace]. Diagnostics for the user: Drive's Activity panel for
+  `cache/arc_easy/`; any `.tmp` or `.lock` files left there; whether the files
+  show in the Drive web UI but not in the Colab mount; the storage quota.
+- **Mitigation now (`055c77f`):** `verify-cache --splits validation --record`
+  for cell 9, which records train and test as "file missing", not verified.
+  Cell 10 (train audit) stops until train is restored and is never switched
+  to validation, the gate split.
+- **Recovery plan (cell 11, gated by `CACHE_RECOVERY_APPROVED`):**
+  1. Separate clone at **`44fc12a`** (the canonical build commit; the
+     generator, dataset and encoder code is unchanged since, only
+     `config.py` gained `QUANTUM_SIMULATOR`), the Step 6 command
+     (`build_cache.py --arc-config ARC-Easy --gen-seed 0`), into the new
+     folder `cache_rebuild_e15/arc_easy`. The canonical folder is not written.
+  2. **Control first: rebuild validation** and compare it with the surviving
+     canonical file (`cache_recovery.py compare`: file sha256 → `EXACT`;
+     else `hypotheses_sha256` → `SAME_TEXT`; else `DIFFERENT`; plus per-item
+     tensor differences). Anything but `EXACT` stops, after ≈ 10 min.
+  3. Train, then test; compare with the manifest. All `EXACT` → `restore`
+     (copies only exact files, never overwrites), the full three-split
+     check, then the backup (cell 12). Otherwise stop and report; the
+     decision is whether the rebuild becomes a new canonical cache with a
+     Tier 0′ control.
+  - **Expected:** not `EXACT` under Colab's torch 2.14.1. The cache file
+    stores its build's provenance, including each segment's torch version,
+    device name and start index (`training/dataset.py` `_start_provenance`),
+    so the file hash differs even if the text and tensors agree. Even under
+    2.11.0 the segment start indices must match the original build's
+    interruptions (the compare prints both). An exact restore would need
+    torch 2.11.0+cu130 in a separate environment on Colab (a decision; Colab's
+    own torch is never reinstalled). The ARC-Easy download from the Hub must
+    also be unchanged [ASSUMPTION].
+  - **T4 time [DERIVED from the 0.58 s/question generation rate of the
+    20-question E8/E12 smoke run, assumed linear]:** validation 570 × 0.58 s
+    ≈ 5.5 min, train 2251 ≈ 22 min, test 2376 ≈ 23 min, ≈ 50 min of
+    generation; with model loads, option scoring, encoding and Drive writes
+    ≈ **1–1.5 h**, over the 1 h limit, so it needs the go-ahead. If the
+    validation control fails, ≈ 10 min.
+- **Backup rule (2026-12-05):** after any canonical cache build or restore,
+  copy the cache to a second location and record every sha256
+  (`cache_recovery.py backup`, Step 7 cell 12; `CLAUDE.md`). Run it now for
+  what survives (validation and the headers).
+- **Tests:** `tests/test_cache_recovery.py` (15).
+
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**
