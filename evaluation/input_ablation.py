@@ -102,6 +102,8 @@ CORRUPTIONS = {
     },
 
     "O := zeros": lambda x: {**x, "O": torch.zeros_like(x["O"])},
+
+    "Q := zeros": lambda x: {**x, "Q": torch.zeros_like(x["Q"])},
 }
 
 HYPOTHESIS_CHANNELS = (
@@ -116,16 +118,21 @@ HYPOTHESIS_CHANNELS = (
 
 
 @torch.no_grad()
-def input_ablation(model, loader, device):
+def ablation_records(model, loader, device):
+    """
+    Per-item 0/1 correctness under every corruption, in loader order, and
+    the intact pass's per-item collapse entropy and answer entropy
+    (evaluation/uncertainty.py).
+    """
+
+    from evaluation.uncertainty import masked_entropy
 
     model.eval()
 
-    results = {}
+    records = {name: [] for name in CORRUPTIONS}
+    collapse_entropy, answer_entropy = [], []
 
     for name, fn in CORRUPTIONS.items():
-
-        correct = 0
-        total = 0
 
         for batch in loader:
 
@@ -135,12 +142,23 @@ def input_ablation(model, loader, device):
 
             out = model(**fn(inputs))
 
-            correct += (out["scores"].argmax(dim=1) == y).sum().item()
-            total += y.size(0)
+            records[name] += (out["scores"].argmax(dim=1) == y).int().tolist()
 
-        results[name] = correct / total
+            if name == "intact":
+                collapse_entropy += masked_entropy(
+                    out["collapse_probs"], out["H_mask"]).tolist()
+                answer_entropy += masked_entropy(
+                    out["scores"].exp(), out["O_mask"]).tolist()
 
-    return results
+    return {"records": records, "collapse_entropy": collapse_entropy,
+            "answer_entropy": answer_entropy}
+
+
+def input_ablation(model, loader, device):
+
+    records = ablation_records(model, loader, device)["records"]
+
+    return {name: sum(r) / len(r) for name, r in records.items()}
 
 
 def report(results, threshold=0.005):
@@ -298,6 +316,14 @@ def resolve_model_config(ckpt, ckpt_path, config_path=None):
     return load_checkpoint_file(sidecar)
 
 
+def check_split(split):
+    """Input ablations read train or validation, never test (CLAUDE.md rule 5)."""
+
+    if split not in ("train", "validation"):
+        raise ValueError(f"input ablation refuses split {split!r}: only train or "
+                         f"validation (the test split is never used for diagnostics)")
+
+
 def load_for_ablation(ckpt_path, config_path, split, cache_dir, arc_config,
                       max_samples, device):
     """
@@ -306,6 +332,8 @@ def load_for_ablation(ckpt_path, config_path, split, cache_dir, arc_config,
     to the run's, and the validation data must be the data the run
     validated on: same size and same hypotheses hash.
     """
+
+    check_split(split)
 
     ckpt = load_checkpoint_file(ckpt_path, map_location=device)
 
@@ -360,7 +388,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", type=str, required=True)
     parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--split", type=str, default="validation")
+    parser.add_argument("--split", type=str, default="validation",
+                        choices=["train", "validation"])
     parser.add_argument("--cache-dir", type=str, default=CACHE_DIR)
     parser.add_argument(
         "--arc-config", type=str, default=None,
