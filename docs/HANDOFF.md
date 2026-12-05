@@ -3,8 +3,8 @@
 Builder: Claude Code · Reviewer: Claude on claude.ai (reads GitHub) · Runs
 and decisions: the user. Updated at the end of every session (CLAUDE.md).
 
-**Last updated:** 2026-12-05 · Tier 1 started (T1c first) ·
-**PINNED_COMMIT = `89975f8`** · **incident E15 open** (train/test cache missing)
+**Last updated:** 2026-12-06 · Tier 1 started (T1c first) ·
+**PINNED_COMMIT = `b1c1349`** · **incident E15 open** (train/test cache missing)
 
 ## Done this session (all 2026-12-05)
 | Item | Commit |
@@ -15,8 +15,10 @@ and decisions: the user. Updated at the end of every session (CLAUDE.md).
 | **E15:** validation-only cache check for cell 9; cell 10 blocked on train; recovery cell 11 (gated) and backup cell 12; `cache_recovery.py` | `055c77f` |
 | E15 incident record, recovery plan, backup rule (CLAUDE.md) | `62bbf01` |
 | **E15 update:** stale locks moved aside (`locks`); cell 11 = validation probe only, decided on content; option (c) `CONTENT_EQUIVALENT` restore with a new manifest | `89975f8` |
+| Probe result (`CONTENT_EQUIVALENT`, bit-identical) recorded; **PD-18** acceptance rule committed before the rebuild | `d0c7c7e` |
+| **PD-18 restore:** cell 11b (train/test rebuild, text-hash acceptance, new manifest, content check, backup); cell 10 re-enabled | `b1c1349` |
 
-Tests: 427 passed, 2 skipped. No model or forward-pass change.
+Tests: 436 passed, 2 skipped. No model or forward-pass change.
 
 ## Incident E15 (issues.md)
 `arc_easy_train.pt` and `arc_easy_test.pt` are missing on Drive (headers
@@ -35,27 +37,19 @@ deleted; a live lock stops).
   second location and record the sha256s (cell 12).
 
 ## Decisions needed
-1. **After the validation probe (cell 11):** if `CONTENT_EQUIVALENT`,
-   whether to rebuild train and test (≈ 1 h T4 [DERIVED]) and restore them
-   under option (c). Note: for train/test only the text hash can be checked
-   against the manifest (their canonical files are gone), so `restore`
-   refuses them as `SAME_TEXT` until you decide that a content-equivalent
-   validation probe plus matching train/test text hashes is enough.
-   Recommendation: accept that, if the probe shows 570/570 texts, tensors
-   ≤ 1e-5 and identical margin correctness.
+None now. Later: training on the restored cache (Tier 0′, E14) is refused by
+`step7_runs.py train` until you decide how it is checked.
 
 ## Next step
-Cell 9, cell 12 (backup of what survives), cell 11 (validation probe). Cell
-10 and the audit wait for train.
+Cell 11b (restore), then cell 10 (train audit sample) and the labelling.
 
 ## Colab (Step 7 notebook, T4; any `SESSION_NUMBER`)
-1. Cell 0: `PINNED_COMMIT = "89975f8"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
-2. Cell 9: moves the stale locks aside (prints `[LOCK STALE] … -> moved to`),
-   then the input ablation (validation only; ≈ 15 min [ASSUMPTION]). If it
-   stops with "do not reproduce" or "live build lock", paste it. Otherwise
-   paste the table.
-3. Cell 12: back up the surviving cache files. Paste the output.
-4. Cell 11: validation probe (≈ 6–10 min). It stops after the comparison
-   whatever the verdict. Paste the output: verdict, (1) texts n/570,
-   (2) max abs diffs, (3) margin correctness.
-5. Cell 10: do not run (it stops until train is restored).
+1. Cell 0: `PINNED_COMMIT = "b1c1349"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
+2. **Cell 11b** (≈ 45–60 min [DERIVED]): rebuild train and test, restore
+   under PD-18, check, back up. It stops with "refusing to restore …
+   nothing copied" if a text hash differs: paste that. Otherwise paste the
+   compare, `[RESTORED]`, `[CACHE OK]` and `[BACKUP]` lines. Do not rerun
+   cell 11; 11b reads its `compare_validation.json`.
+3. **Cell 10**: draws the 100-row train audit sample. Label it by the rubric,
+   then `python scripts/attack_audit.py score --labels <csv>`; send the score.
+4. Cell 9 (input ablation), if not yet run: paste the table.
