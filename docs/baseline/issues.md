@@ -1493,9 +1493,8 @@ part of C2.
 ### E15 — Incident: canonical train and test cache files missing on Drive
 - **Category:** E · **Severity:** High (blocks the train audit, any Tier 1
   build from the canonical train cache, and any Tier 0′ run) · **Status:**
-  **open**; evaluation on validation unblocked (`055c77f`); stale locks
-  handled (`89975f8`); validation probe `CONTENT_EQUIVALENT`; train/test
-  rebuild approved under PD-18
+  **closed 2026-12-06**: train and test restored as content-equivalent
+  under PD-18 (cell 11b, `b1c1349`); all three splits verified and backed up
 - **What (user, 2026-12-05):** `cache/arc_easy/arc_easy_train.pt` and
   `arc_easy_test.pt` are gone from Drive; their `.header.json` files remain;
   `arc_easy_validation.pt` is intact. Not in the Drive trash. Tier 0 results
@@ -1617,6 +1616,50 @@ part of C2.
     original file hashes, so they refuse the restored train/test. Any
     training on them is a Tier 0′ question (E14) and needs a decision.
   - **Tests:** `tests/test_cache_recovery.py` (37).
+- **Restore result (user, 2026-12-06; cell 11b at `b1c1349`; log
+  `runs/20261205_191213_b1c1349_step7s1/e15_train_test_restore.log`):** train
+  and test `SAME_TEXT`, text hashes `f7c063b9…` / `ff7051f5…` equal to the
+  manifest's; accepted under PD-18; restored; `verify-cache --restored-manifest`
+  `[CACHE OK]` on all three splits; backed up to `arc_easy_e15_restored/`. The
+  rebuilt train also reproduces every cache quality statistic of the
+  original build exactly. **E15 closed.** The canonical cache is now the
+  original validation file plus content-equivalent train and test, described
+  by `cache_manifest_e15_restored.json` (reference: the 44fc12a manifest).
+- **Log fix (`907d670`):** `compare` printed "STOP: neither exact nor
+  content-equivalent. Do not copy …" for the `SAME_TEXT` splits that
+  `restore` then accepted under PD-18, so the log contradicted itself. `compare`
+  now says that a matching text hash is not decided there; `restore` prints
+  a `[DECISION]` line per split (e.g. "SAME_TEXT: accepted under PD-18");
+  STOP remains for `DIFFERENT`.
+- **CUDA out-of-memory warnings during the rebuild (user: four
+  `CUDACachingAllocator` warnings, 1.4–2.4 GB).** What the code allows
+  [VERIFIED: `git show 44fc12a:training/dataset.py`, lines 323-366 and
+  535-537]: an exception from generation or option scoring never passes
+  silently. It is caught and printed with a marker, and takes one of three
+  fallback paths:
+  1. `[BATCH GENERATE FAILED]`: the batch's hypotheses are replaced by
+     template fallbacks (`is_fallback = True`);
+  2. `[OPTION SCORING FAILED]`: option scoring is retried one question at a
+     time; what still fails stores zeros and `score_failed = True`;
+  3. `[SKIP]`: the question is dropped.
+  - **Excluded by the evidence:** paths 1 and 3 change the hypothesis texts
+    or the number of items, so they would change the text hash. Both text
+    hashes equal the manifest's, so neither ran [VERIFIED by the hash
+    match].
+  - **Not excluded by the text hash:** path 2 changes only `llm_logprob`,
+    which the text hash does not cover. A successful per-question retry
+    would give the same log-probabilities up to GPU batch-shape rounding.
+    The identical quality statistics (score_failed count, LLM option
+    likelihood accuracy) are consistent with no retry but do not prove it.
+  - **So:** a warning line without any of the three markers means no
+    exception reached the build. The allocation was satisfied, and the
+    batch went through the normal path unchanged. [HYPOTHESIS: the caching
+    allocator freed cached blocks and retried the allocation, the standard
+    torch behaviour on a failed cudaMalloc; the warning text was not seen
+    here.] Cell 10 now runs `cache_recovery.py scan-log` on the restore log
+    first: it lists the memory warnings and **stops if any fallback marker
+    is present** (`907d670`). If it stops, E15 is reopened.
+  - **Tests:** `tests/test_cache_recovery.py` (43).
 
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**

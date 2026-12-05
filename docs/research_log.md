@@ -657,3 +657,19 @@ fix commit cannot name itself.
   `arc_easy_e15_restored/`. Cell 10 re-enabled with the content check.
   Training/baselines still require the original file hashes.
 - **Tests:** 436 passed, 2 skipped.
+
+## 2026-12-06 — E15 closed: train/test restored under PD-18 (T4, Colab torch 2.14.1+cu130)
+
+- **Run (user):** Step 7 cell 11b at `b1c1349`; log
+  `runs/20261205_191213_b1c1349_step7s1/e15_train_test_restore.log`.
+- **Result:** train and test `SAME_TEXT`, text hashes `f7c063b9…` /
+  `ff7051f5…` = manifest; accepted under PD-18, restored, all three splits
+  `[CACHE OK]`, backed up. Rebuilt train reproduces every cache quality
+  statistic of the original exactly. E15 closed.
+- **Four CUDA OOM warnings** (`CUDACachingAllocator`, 1.4–2.4 GB) during
+  generation. The text hashes rule out the generation-fallback and skip
+  paths; only a per-question option-scoring retry (llm_logprob only) is not
+  ruled out by them. Cell 10 now scans the log for the three fallback
+  markers and stops on any (`907d670`).
+- **`907d670`:** `compare` no longer prints STOP for `SAME_TEXT`; `restore`
+  prints its `[DECISION]`. Tests: 442 passed, 2 skipped.
