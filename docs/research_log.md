@@ -557,3 +557,31 @@ fix commit cannot name itself.
   closed.
 - **Next (proposed, awaiting approval):** validation-only input ablation of
   the 6 A3 / F0 best checkpoints.
+
+## 2026-12-05 — Tier 1 start: input ablation, η audit tooling, T1c proposal (CPU; no run)
+
+- **Input ablation (approved as proposed, `b819ddc`):**
+  `scripts/input_ablation_runs.py` over A3/F0 × seeds 0/1/2 best checkpoints
+  from `step7_2966775/ckpt`, validation only (test refused in code); every
+  corruption of `evaluation/input_ablation.py` plus the new Q := zeros;
+  item-paired bootstrap of (corrupted − intact), seeds averaged. Added: per
+  item collapse entropy and answer entropy; mean entropy correct vs wrong,
+  AUROC (item-bootstrap 95% CI), risk-coverage and AURC
+  (`evaluation/uncertainty.py`). Diagnostic only. Step 7 notebook cell 9.
+  Not run yet.
+- **U1 (`911ded7`, docs only):** uncertainty-triggered evidence, the user's
+  idea, proposed after Tiers 2/3. Pre-registered: dropped if the AUROC CI
+  includes 0.5 for both entropies.
+- **T1c step 1 (`bb7adc8`):** `scripts/attack_audit.py` sample / score,
+  `docs/baseline/attack_audit_rubric.md`, notebook cell 10 (train, seed
+  20261205, n = 100). Nothing labelled.
+- **T1c steps 2–3:** proposal `docs/baseline/t1c_verifier_proposal.md`
+  (stance verifier on the same 0.5B model, Youden τ on the 100 train labels,
+  R = 3 regeneration, `stance_failed` flag, flag default off, staging cache
+  copied from the Tier 0 validation cache, gate 164/570 + McNemar,
+  second audit on verified validation attacks; ≈ 15–45 min T4
+  [DERIVED from ASSUMPTIONS]). Not implemented; awaiting approval.
+- **Environment:** the q211 test venv was rebuilt (scratchpad cleaned);
+  torch 2.11.0 CPU.
+- **Tests:** 390 passed, 2 skipped (was 365 + 2 skipped; +9 ablation /
+  uncertainty, +16 audit).

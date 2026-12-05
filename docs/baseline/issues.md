@@ -83,6 +83,15 @@ full ARC-Easy, the canonical cache verified, plus the three baselines on test.
 runs: B1, B2, B3, B10; B8 budget part (drift analysis open). Seeds 0/1/2
 replace the plan's 42/43/44, fixed before the runs.
 
+**Tier 1 started (2026-12-05; PD-3, PD-15, T1c first).** Validation-only
+input ablation of the six A3/F0 checkpoints, with the collapse-entropy and
+answer-entropy error-prediction diagnostic: code `b819ddc` (Step 7 notebook
+cell 9), not yet run. T1c step 1, the manual η audit: tooling `bb7adc8`
+(notebook cell 10; rubric `attack_audit_rubric.md`), not yet sampled or
+labelled. T1c steps 2–3 (verifier, regeneration): proposal only,
+`t1c_verifier_proposal.md`. U1 (uncertainty-triggered evidence, the user's
+idea) added to `improvement_plan.md` as a proposed item (`911ded7`).
+
 **Phase 4 — data**
 18. **D1, D2** Re-measure the hypothesis signal and diversity on the full ARC-Easy cache.
 19. **D3, D4** Prompt sees one option; encoder truncation / single sample.
@@ -1102,6 +1111,12 @@ as measurement only; D5 in Phase 4; C6/C7 for the supervisor).
   below chance (z −7.6 / −4.3, train / validation): anti-informative.
   First-order implied η ≈ 0.91 ± 0.07 (train), 0.99 ± 0.16 (validation);
   details and assumptions in dossier D5. The audit is still needed.
+- **Audit tooling (2026-12-05, `bb7adc8`):** `scripts/attack_audit.py`
+  (`sample`: 100 train attacks, seed 20261205, no answer key; `score`: η̂ with
+  an exact Clopper–Pearson CI) and `attack_audit_rubric.md` (η counts
+  `NEUTRAL_OR_OFF_TOPIC`, justified there). Pre-registered: η̂ < 0.05 drops
+  T1c. Verifier and regeneration: proposal `t1c_verifier_proposal.md`,
+  awaiting approval.
 
 ### C6 — The collapse over hypotheses is near-uniform
 - **Category:** C · **Severity:** High · **Status:** open · **needs supervisor discussion**
