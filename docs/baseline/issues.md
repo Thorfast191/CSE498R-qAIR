@@ -1466,5 +1466,29 @@ part of C2.
   `mps` only (float32 tolerances, already tested at ≤ 1e-5). Or skip `mps` in
   `resolve_device`. Workaround now: run locally with the CPU device.
 
+### E14 — Colab's torch moved off the pin (2.14.1+cu130 vs 2.11.0+cu130)
+- **Category:** E · **Severity:** High (blocks every Colab cell after cell 3) ·
+  **Status:** **mitigated for evaluation and sampling (`75c21cd`); training
+  blocked pending the user's approval**
+- **Evidence (user, 2026-12-05):** Step 7 notebook cell 3 stopped with
+  "requirements.txt pins torch==2.11.0+cu130, Colab ships 2.14.1+cu130".
+  Colab upgraded its preinstalled torch. torch is never reinstalled (E11).
+- **Fix (recorded environment change, not a bypass):** the pin stays
+  2.11.0+cu130, the build that produced every Tier 0 number.
+  `EVAL_ONLY_TORCH_OVERRIDE` (cell 0, default False) lets cells 9 (input
+  ablation) and 10 (audit sample) run on Colab's torch. Cell 3 prints
+  `[ENV CHANGE]` and writes `env_change.json`; both scripts record torch, CUDA,
+  GPU and the pin mismatches in their output
+  (`training/environment.evaluation_environment`). Cells 6 (training) and 7
+  (baselines) refuse while it is active; `check_pins` still refuses training.
+- **Reproduction check:** cell 9 compares each Tier 0 checkpoint's intact
+  validation accuracy with its logged best validation accuracy, and now stops
+  (non-zero exit, after saving the report) on any MISMATCH.
+- **Rule for later training:** training on a torch other than the pin needs
+  the user's approval. Any Tier 1 training on a new torch is compared against
+  a **Tier 0′ control run in the same environment**, never against the
+  2.11.0 Tier 0 numbers (`baseline_results.md`).
+- **Tests:** `tests/test_env_change_eval_only.py` (7).
+
 ### Note for every training run
 **Always commit before starting a training run; the code fingerprint ignores untracked .py files.**

@@ -585,3 +585,17 @@ fix commit cannot name itself.
   torch 2.11.0 CPU.
 - **Tests:** 390 passed, 2 skipped (was 365 + 2 skipped; +9 ablation /
   uncertainty, +16 audit).
+
+## 2026-12-05 — Decisions PD-16 / PD-17; E14 torch change (CPU; no run)
+
+- **Decisions recorded** (`23f7c8f`, before cell 9 is read): PD-16, T1c
+  steps 2–3 approved with conditions; PD-17, the U1 rule (F0 decides; a CI
+  below 0.5 is not met). `score` reports the signed attack signal with a
+  95% CI (`66c554a`).
+- **E14 (`75c21cd`):** Colab ships torch 2.14.1+cu130; the pin stays
+  2.11.0+cu130. An explicit eval-only override for cells 9 and 10
+  (`[ENV CHANGE]`, recorded); training and baseline cells refuse; cell 9
+  stops if a Tier 0 checkpoint does not reproduce its logged validation
+  accuracy. Any Tier 1 training on a new torch needs a Tier 0′ control in
+  the same environment.
+- **Tests:** 399 passed, 2 skipped.
