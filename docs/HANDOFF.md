@@ -4,7 +4,7 @@ Builder: Claude Code · Reviewer: Claude on claude.ai (reads GitHub) · Runs
 and decisions: the user. Updated at the end of every session (CLAUDE.md).
 
 **Last updated:** 2026-12-06 · Tier 1 started (T1c first) ·
-**PINNED_COMMIT = `b1c1349`** · **incident E15 open** (train/test cache missing)
+**PINNED_COMMIT = `907d670`** · E15 closed (train/test restored under PD-18)
 
 ## Done this session (all 2026-12-05)
 | Item | Commit |
@@ -17,16 +17,16 @@ and decisions: the user. Updated at the end of every session (CLAUDE.md).
 | **E15 update:** stale locks moved aside (`locks`); cell 11 = validation probe only, decided on content; option (c) `CONTENT_EQUIVALENT` restore with a new manifest | `89975f8` |
 | Probe result (`CONTENT_EQUIVALENT`, bit-identical) recorded; **PD-18** acceptance rule committed before the rebuild | `d0c7c7e` |
 | **PD-18 restore:** cell 11b (train/test rebuild, text-hash acceptance, new manifest, content check, backup); cell 10 re-enabled | `b1c1349` |
+| E15 closed; compare/restore log made consistent (`[DECISION]`); `scan-log` for build fallbacks, run by cell 10; OOM warnings documented | `907d670` |
 
-Tests: 436 passed, 2 skipped. No model or forward-pass change.
+Tests: 442 passed, 2 skipped. No model or forward-pass change.
 
-## Incident E15 (issues.md)
-`arc_easy_train.pt` and `arc_easy_test.pt` are missing on Drive (headers
-remain, validation intact, not in trash). Tier 0 results are unaffected.
-Root cause unknown; no repo code deletes cache files. Drive recovery
-restored three stale Oct-28 `.lock` files (not the `.pt` files); they never
-affect a reader, and cells 9 and 11 move them to `_stale_locks/` (never
-deleted; a live lock stops).
+## Incident E15 (issues.md): closed
+Train and test restored as content-equivalent under PD-18 (text hashes =
+manifest), all three splits verified, backed up. The cache is now described
+by `cache_manifest_e15_restored.json` (reference: the 44fc12a manifest).
+The CUDA OOM warnings: the hashes rule out generation fallbacks and skips;
+cell 10 checks the log for any fallback marker and stops if one is found.
 
 ## Rules in force
 - **E14:** torch pin 2.11.0+cu130; eval and sampling only on Colab's 2.14.1
@@ -41,15 +41,16 @@ None now. Later: training on the restored cache (Tier 0′, E14) is refused by
 `step7_runs.py train` until you decide how it is checked.
 
 ## Next step
-Cell 11b (restore), then cell 10 (train audit sample) and the labelling.
+Cell 10 (train audit sample), labelling, `score`. Then PD-16 if η̂ ≥ 0.05.
 
 ## Colab (Step 7 notebook, T4; any `SESSION_NUMBER`)
-1. Cell 0: `PINNED_COMMIT = "b1c1349"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
-2. **Cell 11b** (≈ 45–60 min [DERIVED]): rebuild train and test, restore
-   under PD-18, check, back up. It stops with "refusing to restore …
-   nothing copied" if a text hash differs: paste that. Otherwise paste the
-   compare, `[RESTORED]`, `[CACHE OK]` and `[BACKUP]` lines. Do not rerun
-   cell 11; 11b reads its `compare_validation.json`.
-3. **Cell 10**: draws the 100-row train audit sample. Label it by the rubric,
-   then `python scripts/attack_audit.py score --labels <csv>`; send the score.
-4. Cell 9 (input ablation), if not yet run: paste the table.
+1. Cell 0: `PINNED_COMMIT = "907d670"`, `EVAL_ONLY_TORCH_OVERRIDE = True`; run cells 0–3.
+2. **Cell 10** (seconds): scans the restore log (prints the memory warnings,
+   then "No fallback path ran"; any `[FALLBACK]` line stops it: paste that),
+   checks train on content (`[CACHE OK] train`), draws the sample
+   `t1c_attack_audit/attack_audit_train_s20261205.csv`.
+3. Download the CSV. Label all 100 rows by `docs/baseline/attack_audit_rubric.md`.
+   Do not open the `.meta.json` until you have finished.
+4. Score it: `python scripts/attack_audit.py score --labels <labelled.csv>`;
+   paste the output (η̂ with CI, SUPPORTS rate, signed signal, per-class counts).
+5. Cell 9 (input ablation), if not yet run: paste the table.
